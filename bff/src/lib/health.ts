@@ -38,7 +38,7 @@ import { specialName } from './specialChapters';
 import { slowStreakNow } from './sourceHealth';
 import { listBudgetFor } from './sources/budget';
 import { cbzPageDims, DL_ROOT, LIBRARY_ROOT, lastScanReport, QUIET_WALK, type WalkIssue, type WalkReason } from './library';
-import { longStrip, type PageDim } from './longStrip';
+import { longStrip, STRIP_HEIGHT, type PageDim } from './longStrip';
 import { countsAsMissing, downloadCensus, fsTypeOf, type Census } from './downloadCensus';
 import { applyIgnores, keepIgnoresAlive, loadIgnores, noIgnores, type Finding, type IgnorableCheck, type IgnoreCtx } from './healthIgnore';
 import { chapterFileRel } from './downloader';
@@ -795,6 +795,36 @@ export async function measured(
 }
 
 /**
+ * A series whose chapters are mostly one or two pages (#495): a web comic whose every release is one ordinary image, an
+ * xkcd-style strip. Short is that series' normal, so its short chapters are no finding -- nor are the next ones it
+ * releases, since this is asked of the series each time. Judged by the series' own whole-numbered chapters, at least
+ * SHORT_NORM_MIN of them and SHORT_NORM_SHARE short. Image sizes cannot tell such a strip from a failed download (a
+ * notice is an ordinary-sized image too); the series' own pattern can. A series of normal chapters with one short one
+ * is still reported. An SQL test on `${b}.series_id`, one hashed subplan for the whole query.
+ * ⚠️ A chapter stitched into long strips (lib/longStrip.ts, by the cached page_dims) is a whole chapter, not a short one,
+ * so it does not count as short here: a webtoon stitched into strips is not a series of short chapters, and a failed
+ * download among its strips is still a finding. Reintroduce by counting every `pages <= 2`: "the repair leaves a chapter
+ * stitched into long strips alone" in repair.int.test.ts never reaches its real short chapter.
+ * Reintroduce returning 'false' instead: "a series whose every chapter is one page is not a finding" in
+ * health.int.test.ts finds its chapters listed.
+ */
+export const SHORT_NORM_MIN = 5;
+export const SHORT_NORM_SHARE = 0.8;
+/** longStrip() of `${n}.page_dims`, in SQL: false when not measured. */
+const stripSql = (n: string): string =>
+  `coalesce((SELECT bool_and(x.w > 0 AND x.h > 0) AND sum(x.h / NULLIF(x.w, 0)) >= ${STRIP_HEIGHT}
+               FROM (SELECT CASE WHEN jsonb_typeof(d->'width') = 'number' THEN (d->>'width')::float8 ELSE 0 END AS w,
+                            CASE WHEN jsonb_typeof(d->'height') = 'number' THEN (d->>'height')::float8 ELSE 0 END AS h
+                       FROM jsonb_array_elements(CASE WHEN jsonb_typeof(${n}.page_dims) = 'array' THEN ${n}.page_dims ELSE '[]'::jsonb END) d) x),
+            false)`;
+export const shortIsTheNorm = (b: string): string =>
+  `${b}.series_id IN (SELECT n.series_id FROM lib_books n
+                       WHERE n.number = floor(n.number) AND n.pruned_at IS NULL AND n.pages > 0
+                       GROUP BY n.series_id
+                      HAVING count(*) >= ${SHORT_NORM_MIN}
+                         AND count(*) FILTER (WHERE n.pages <= 2 AND NOT ${stripSql('n')}) >= ${SHORT_NORM_SHARE} * count(*))`;
+
+/**
  * Whole-numbered chapters that turned out to be one or two images: almost always a failed download.
  *
  * Not a chapter stitched into one or two long strips (v0.55.10, lib/longStrip.ts): on the live server 6 of the 20 were,
@@ -811,10 +841,11 @@ async function shortChapters(): Promise<HealthCheck> {
     root: string | null; file: string; short_confirmed_at: string | null; missing_pages: number[] | null;
     short_result: { at?: string; why?: string; asked?: number; answered?: number; best?: number; hunt?: string; by?: string | null } | null;
     page_dims: PageDim[] | null; chapter_name: string | null; book_title: string | null; listed_title: string | null;
+    norm: boolean;
   }>(
     `SELECT b.id, b.series_id, ls.title, ls.folder, b.number::float8 AS number, b.pages, b.root, b.file,
             b.short_confirmed_at, b.missing_pages, b.short_result, b.page_dims,
-            b.chapter_name, b.title AS book_title, sl.title AS listed_title
+            b.chapter_name, b.title AS book_title, sl.title AS listed_title, ${shortIsTheNorm('b')} AS norm
        FROM lib_books b JOIN lib_series ls ON ls.id = b.series_id AND ${visibleToAll('ls')}
        LEFT JOIN series_listing sl ON sl.series_id = b.series_id AND sl.number = b.number
       WHERE b.pages BETWEEN 1 AND 2 AND b.number = floor(b.number) AND b.pruned_at IS NULL
@@ -826,13 +857,20 @@ async function shortChapters(): Promise<HealthCheck> {
   // notice is (lib/specialChapters.ts), and is counted in the summary rather than listed. Before the measuring, so a
   // special spends none of this report's reads. Reintroduce by dropping the test: "a chapter titled as a special is not
   // short" in health.int.test.ts finds it listed.
+  // ...and a series whose chapters are mostly this short is left out the same way, counted (#495, shortIsTheNorm). Its
+  // chapters are still measured, after everything else and with what is left of the reads: a series stitched into long
+  // strips that nobody has measured yet looks like one of short chapters until it is, and measured, it is judged as a
+  // series of whole chapters by the next report, a failed download among them listed.
   let specials = 0;
+  let usual = 0;
   const budget = { left: MEASURE_PER_REPORT };
   const rows: typeof found = [];
   for (const r of found) {
+    if (r.norm) continue;
     if (!r.short_confirmed_at && specialName(Number(r.number), r.chapter_name, r.book_title, r.listed_title)) { specials++; continue; }
     if (!longStrip(await measured(r, budget))) rows.push(r);
   }
+  for (const r of found) if (r.norm && !longStrip(await measured(r, budget))) usual++;
   const item = (r: typeof rows[number]): HealthItem => {
     // "Fix" replaces the file, so it is offered ONLY for a file this server downloaded and named itself:
     // the download root, under exactly the name chapterFileRel writes. Somebody's own copy in the read
@@ -888,8 +926,9 @@ async function shortChapters(): Promise<HealthCheck> {
       live ? say('short.live', { n: live }) : say('short.none'),
       quiet > 0 && say('short.quiet', { n: quiet }),
       specials > 0 && say('short.specials', { n: specials }),
+      usual > 0 && say('short.usual', { n: usual }),
     ]),
-    ...noteOf([say('short.note'), joined('sentence', say('short.specialNote')), hiddenPart(hidden)]),
+    ...noteOf([say('short.note'), joined('sentence', say('short.specialNote')), joined('sentence', say('short.usualNote')), hiddenPart(hidden)]),
     items: shown,
   }, items);
 }
@@ -1234,18 +1273,9 @@ export async function sourceTrouble(ctx: IgnoreCtx = noIgnores()): Promise<Healt
             sh.stages, sh.live_at, sh.live_by, sh.live_state, sh.live_code, sh.live_stage,
             -- The engine's name for an extension source that is not registered right now (sourceLabel).
             (SELECT sn.name FROM suwayomi_sources sn WHERE 'sw:' || sn.source_id = sh.source_id LIMIT 1) AS engine_name,
-            -- ls.source_id, NOT ls.source: the former is the adapter id ('aqua'), the latter is the
-            -- display name as it was at add time ('Aqua Manga (EN)'). This compared a name to an id, so it
-            -- matched nothing and every row of this check has always reported "0 series use it".
-            -- Followers count as well as primaries (series_sources), and a series counts ONCE however many
-            -- ways it reaches this source: since v0.31.0 a series can follow several sources, so counting
-            -- primaries alone called a source nobody-uses while it was the only one carrying ten series --
-            -- and this check now greys a source on exactly that number.
-            (SELECT count(*) FROM lib_series ls
-              WHERE ${visibleToAll('ls')}
-                AND (ls.source_id = sh.source_id
-                     OR EXISTS (SELECT 1 FROM series_sources ss2
-                                 WHERE ss2.series_id = ls.id AND ss2.source_id = sh.source_id)))::int AS series
+            -- The series count is filled in below, in one pass for every listed source: as a correlated
+            -- subquery this scanned lib_series once per row, ~250 ms each on a 189k library.
+            0::int AS series
        FROM source_health sh
       WHERE sh.status <> 'ok' OR sh.disabled = true OR sh.empty_streak >= 3 OR sh.slow_streak >= 3
          OR sh.live_state IN ('fail', 'inconclusive') OR sh.stages::text LIKE '%failAt%'
@@ -1257,6 +1287,23 @@ export async function sourceTrouble(ctx: IgnoreCtx = noIgnores()): Promise<Healt
     [slowed],
   );
   const now = Date.now();
+  // A series counts ONCE however many ways it reaches a source, and followers count as well as primaries: since
+  // v0.31.0 a series can follow several sources, so counting primaries alone called a source nobody-uses while it
+  // was the only one carrying ten series. One grouped pass rather than a correlated count per source.
+  // ls.source_id, NOT ls.source: the former is the adapter id ('aqua'), the latter is the display name as it was
+  // at add time ('Aqua Manga (EN)'), and comparing that to an id matched nothing.
+  // ⚠️ Never caught: a failed count read as "no series use it" on every row, and this check greys a source on exactly
+  // that, so every troubled source went quiet at once. Failing, it fails the check as the rows' own query does.
+  const usedBy = new Map((await q<{ source_id: string; n: number }>(
+    `SELECT x.source_id, count(DISTINCT x.series_id)::int AS n FROM (
+       SELECT s.id AS series_id, s.source_id FROM lib_series s
+        WHERE ${visibleToAll('s')} AND s.source_id = ANY($1::text[])
+       UNION ALL
+       SELECT ss.series_id, ss.source_id FROM series_sources ss JOIN lib_series s ON s.id = ss.series_id
+        WHERE ${visibleToAll('s')} AND ss.source_id = ANY($1::text[])
+     ) x GROUP BY x.source_id`, [rows.map((r) => r.source_id)],
+  )).map((r) => [r.source_id, Number(r.n)] as const));
+  for (const row of rows) row.series = usedBy.get(row.source_id) ?? 0;
   // v0.49.1: how many series each source is the MAIN source of -- what Find other sources on its row would search for.
   const mainCounts = await mainSourceCounts(rows.map((r) => r.source_id)).catch(() => new Map<string, number>());
   // A source the operator switched off themselves is not a fault, and reading it as one is how a health

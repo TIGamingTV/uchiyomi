@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { q, one, tx } from '../lib/db';
 import { postingOrderSeries, POSTING_ORDER_REFUSAL } from '../lib/numbering';
 import numberingRoutes from './numbering';
+import sourceSettingsRoutes from './sourceSettings';
 import { lastNumber } from '../lib/chapterRanges';
 import findSourcesRoutes from './findSources';
 import autoHeroRoutes from './autoHero';
@@ -116,6 +117,7 @@ import { budgetFor } from '../lib/sources/budget';
 import { switchMainSource } from '../lib/mainSource';
 import { refileFailures } from '../lib/chapterFailures';
 import { prepareCleanup, cleanupPreview, cleanupConfirmation, purgeLeftovers, purgeRefusal, unlistedOf, CleanupRefused } from '../lib/sourceLeftovers';
+import { blockedChaptersOf, blockGroupsFor, BlockRefused, clearBlockedNumbers, purgeBlockedChapters, BlockedPurgeRefused } from '../lib/blockedPurge';
 import { mainUses, retireSource } from '../lib/retireSource';
 import { sourcesOverview } from '../lib/sourcesOverview';
 import { titlesFromBackup, entriesFromBackup, type BackupEntry, type BackupTracker } from '../lib/tachibk';
@@ -512,13 +514,21 @@ async function closeBatchIfSettled(batchId: string): Promise<ImportBatchRow | nu
  * The series the art backfill hunts for: every visible one with no banner, neither found nor an admin's -- and not one
  * an admin set to Use the first page (v0.55.7, lib/seriesArt.ts FIRST_PAGE), for which nothing is looked up. Reintroduce
  * by dropping that condition: "the first page, chosen, keeps online art away" in onlineMatch.int.test.ts finds it here.
+ *
+ * A look already made holds for a month (series_art.looked_at, lib/migrate.ts), so a run nobody asked for would not hunt
+ * the same misses again. ⚠️ An admin's press of Backfill (the route below, today the only run there is) passes `retry`
+ * and looks again at every series still missing a banner, last week's misses included: after AniList gains an entry or
+ * a title is corrected, the press is the only way such a series is asked again, and with the month's skip on it there
+ * was no way at all. Reintroduce by dropping `$2` from the condition: "an admin's Backfill asks again" in
+ * onlineMatch.int.test.ts fails.
  */
-export const artBackfillTargets = () => q<{ id: string; title: string }>(
+export const artBackfillTargets = ({ retry = false }: { retry?: boolean } = {}) => q<{ id: string; title: string }>(
   `SELECT s.id, s.title FROM lib_series s
      LEFT JOIN series_art a ON a.series_id = s.id
      LEFT JOIN series_overrides o ON o.series_id = s.id
     WHERE ${visibleToAll('s')} AND (a.banner IS NULL OR a.banner = '') AND o.banner IS NULL AND o.cover IS DISTINCT FROM $1
-    ORDER BY s.title`, [FIRST_PAGE]);
+      AND ($2::boolean OR a.looked_at IS NULL OR a.looked_at < now() - interval '30 days')
+    ORDER BY s.title`, [FIRST_PAGE, retry]);
 
 /**
  * The art backfill's hunt for one series (Admin → Art → Backfill missing banners): a banner, widest net first-hit-wins
@@ -534,6 +544,9 @@ export const artBackfillTargets = () => q<{ id: string; title: string }>(
  * series" in onlineMatch.int.test.ts finds the other work's cover.
  */
 export async function huntArt(t: { id: string; title: string }): Promise<'banner' | 'cover' | null> {
+  const looked = () => q(
+    `INSERT INTO series_art (series_id, looked_at) VALUES ($1, now())
+     ON CONFLICT (series_id) DO UPDATE SET looked_at = now()`, [t.id]).catch(() => {});
   const names = await namesOf({ id: t.id });
   if (!names.length) names.push(t.title);
   const none: AniListArt = { banner: null, cover: null };
@@ -557,14 +570,14 @@ export async function huntArt(t: { id: string; title: string }): Promise<'banner
       art.cover = (res ?? []).find((r) => r.coverUrl && namesMatch(names, [r.title]))?.coverUrl || null;
     } catch { /* mangadex miss is fine */ }
   }
-  if (!art.banner && !art.cover) return null;
+  if (!art.banner && !art.cover) { await looked(); return null; }
   // checked_at (lib/matchCheck.ts): a row this writes whole is checked; one it only fills keeps the mark of what it
   // already held.
   await q(
     `INSERT INTO series_art (series_id, banner, cover, checked_at) VALUES ($1, $2, $3, now())
      ON CONFLICT (series_id) DO UPDATE SET
        banner = COALESCE(EXCLUDED.banner, series_art.banner),
-       cover  = COALESCE(EXCLUDED.cover,  series_art.cover), fetched_at = now(),
+       cover  = COALESCE(EXCLUDED.cover,  series_art.cover), fetched_at = now(), looked_at = now(),
        checked_at = CASE WHEN EXCLUDED.banner IS NOT NULL AND EXCLUDED.cover IS NOT NULL THEN now() ELSE series_art.checked_at END`,
     [t.id, art.banner, art.cover],
   );
@@ -654,6 +667,8 @@ export default async function adminRoutes(app: FastifyInstance) {
   app.addHook('preSerialization',privateAdminResponse);
   // #116's extension settings and numbering routes: a child of this plugin, so the two hooks above gate them.
   await app.register(numberingRoutes);
+  // A source pack's declared settings, saved by the server (routes/sourceSettings.ts).
+  await app.register(sourceSettingsRoutes);
   // v0.49.1: a series' other names and Find other sources, the same way (routes/findSources.ts).
   await app.register(findSourcesRoutes);
   // v0.51.0: a new automatic banner for a series, the same way (routes/autoHero.ts).
@@ -2183,6 +2198,79 @@ export default async function adminRoutes(app: FastifyInstance) {
   app.get('/api/admin/series/:id/sources/:sourceId/leftovers', (req, reply) => sourceCleanup(req, reply, false));
   app.post('/api/admin/series/:id/sources/:sourceId/cleanup', (req, reply) => sourceCleanup(req, reply, true));
 
+  /**
+   * A blocked group's chapters still on the shelf (#396, lib/blockedPurge.ts): what the Sources & translations sheet
+   * (`seriesId`) and the Scanlation groups editor (none: every series) count before asking to remove them. Read-only.
+   */
+  app.get('/api/admin/blocked-chapters', async (req, reply) => {
+    const p = z.object({ seriesId: z.string().min(1).max(64).optional() }).safeParse(req.query ?? {});
+    if (!p.success) return reply.code(400).send({ error: 'bad_request' });
+    const found = await blockedChaptersOf(p.data.seriesId ?? null);
+    return { chapters: found.books.length, series: found.series, readers: found.readers, books: found.books };
+  });
+
+  /**
+   * Remove them completely: the ids the admin was shown, and of those only what is still a blocked group's under the
+   * series' writer claim and row locks. 409 `refused` when the download folder cannot be written; a series another
+   * task is changing is skipped and named in `busy`.
+   */
+  app.post('/api/admin/blocked-chapters/purge', async (req, reply) => {
+    const b = z.object({ bookIds: z.array(z.string().min(1).max(128)).min(1).max(5000) }).strict().safeParse(req.body);
+    if (!b.success) return reply.code(400).send({ error: 'bad_request', message: 'Which chapters?' });
+    try {
+      const out = await purgeBlockedChapters(b.data.bookIds, {
+        userId: userIdOf(req), req, claim: (id, folder) => claimSeriesWriter([id], [folder]),
+      });
+      return { ok: out.left.length === 0 && out.busy.length === 0, ...out };
+    } catch (e) {
+      if (e instanceof BlockedPurgeRefused) return reply.code(409).send({ error: e.reason, message: e.message, ...(e.fix ? { fix: e.fix } : {}) });
+      throw e;
+    }
+  });
+
+  /**
+   * Block & remove, from a chapter (lib/blockedPurge.ts blockGroupsFor): block the groups behind the picked chapters
+   * for this series, then remove completely the chapters the admin was shown that only blocked groups hold now.
+   * `/preview` runs the same block rolled back and answers what it would leave to blocked groups alone.
+   */
+  const blockBody = z.object({
+    groups: z.array(z.string().trim().min(1).max(80)).min(1).max(50),
+    selected: z.array(z.string().min(1).max(128)).max(5000).optional(),
+    bookIds: z.array(z.string().min(1).max(128)).max(5000).optional(),
+    // Picked chapters not downloaded (a listed number whose download fails): asked about in the preview, and in the
+    // commit the ones it showed, cleared when still only blocked groups' (lib/blockedPurge.ts clearBlockedNumbers).
+    numbers: z.array(z.number().finite().min(0).max(1e6)).max(5000).optional(),
+  }).strict();
+  const blockFor = async (req: FastifyRequest, reply: FastifyReply, commit: boolean) => {
+    const { id } = req.params as { id: string };
+    const b = blockBody.safeParse(req.body);
+    if (!b.success) return reply.code(400).send({ error: 'bad_request', message: 'Which groups?' });
+    try {
+      const out = await blockGroupsFor(id, b.data.groups, { selected: b.data.selected, numbers: b.data.numbers, commit });
+      const chapters = { chapters: out.books.length, series: out.series, readers: out.readers, books: out.books, groups: out.groups, numbers: out.numbers };
+      if (!commit) return chapters;
+      if (out.added.length) {
+        await logAudit('series.settings', { userId: userIdOf(req), detail: { id, blocked: out.added, from: 'chapter' }, req });
+      }
+      // Only this series' chapters, and of those only what was shown: the purge re-checks each under its claim.
+      const mine = new Set((await q<{ id: string }>('SELECT id FROM lib_books WHERE series_id = $1 AND id = ANY($2::text[])',
+        [id, b.data.bookIds ?? []])).map((r) => r.id));
+      const purged = mine.size
+        ? await purgeBlockedChapters([...mine], { userId: userIdOf(req), req, claim: (sid, folder) => claimSeriesWriter([sid], [folder]) })
+        : { removed: 0, bytes: 0, left: [], busy: [] };
+      const cleared = b.data.numbers?.length ? await clearBlockedNumbers(id, b.data.numbers, { userId: userIdOf(req), req }) : [];
+      // `found` is what the block made removable, before any purge: with no ids to remove (a Block under "Translated
+      // by"), the question the sheet then asks at once.
+      return { ok: purged.left.length === 0 && purged.busy.length === 0, blocked: out.added, found: chapters, cleared, ...purged };
+    } catch (e) {
+      if (e instanceof BlockRefused) return reply.code(e.reason === 'not_found' ? 404 : 409).send({ error: e.reason, message: e.message });
+      if (e instanceof BlockedPurgeRefused) return reply.code(409).send({ error: e.reason, message: e.message, ...(e.fix ? { fix: e.fix } : {}) });
+      throw e;
+    }
+  };
+  app.post('/api/admin/series/:id/block-groups/preview', (req, reply) => blockFor(req, reply, false));
+  app.post('/api/admin/series/:id/block-groups', (req, reply) => blockFor(req, reply, true));
+
   app.delete('/api/admin/series/:id/sources/:sourceId', async (req, reply) => {
     const { id, sourceId } = req.params as { id: string; sourceId: string };
     // The main source (#243): a follower takes over, or the series is left with none (lib/manualAttach.ts detachMain).
@@ -3262,19 +3350,24 @@ export default async function adminRoutes(app: FastifyInstance) {
     // EVERY ancestor of every series folder, not just the first segment. The top level of a real library
     // root holds source names written by the downloader -- which this list then flags as such -- so offering
     // only that level meant the one folder an admin actually wanted was unreachable.
-    const seen = new Map<string, number>();
-    for (const r of await q<{ folder: string }>(`SELECT folder FROM lib_series s WHERE ${candidateVisible}`,candidatesParams.values)) {
-      const parts = r.folder.split('/');
-      // Stop before the last segment: that is the series folder itself, and a library of exactly one series
-      // is not a library.
-      for (let i = 1; i < parts.length; i++) {
-        const prefix = parts.slice(0, i).join('/');
-        if (!prefix || reservedPrivateFolder(prefix) || taken.has(prefix)) continue;
-        seen.set(prefix, (seen.get(prefix) ?? 0) + 1);
-      }
-    }
-    const candidates = [...seen.entries()]
-      .map(([path, n]) => ({ path, series: n, looksLikeSource: sources.has(path), depth: path.split('/').length }))
+    //
+    // The prefixes are built in SQL (v0.111.0): splitting 189k folder strings in JS held the Libraries tab for
+    // 2.9 s before it could show a dialog. The inner DISTINCT is what makes count(*) the series a library of
+    // that path would hold -- one row per folder -- and generate_series stops before the last segment, which is
+    // the series folder itself: a library of exactly one series is not a library.
+    const prefixes = await q<{ path: string; series: number }>(
+      `SELECT x.prefix AS path, count(*)::int AS series FROM (
+         SELECT DISTINCT s.folder FROM lib_series s WHERE ${candidateVisible}
+       ) f
+       CROSS JOIN LATERAL (
+         SELECT array_to_string((string_to_array(f.folder, '/'))[1:i], '/') AS prefix
+           FROM generate_series(1, cardinality(string_to_array(f.folder, '/')) - 1) AS i
+       ) x
+       WHERE x.prefix <> ''
+       GROUP BY x.prefix`, candidatesParams.values);
+    const candidates = prefixes
+      .filter((c) => !reservedPrivateFolder(c.path) && !taken.has(c.path))
+      .map((c) => ({ ...c, looksLikeSource: sources.has(c.path), depth: c.path.split('/').length }))
       // Source-named folders sort LAST rather than merely being labelled: they are the ones not to promote,
       // so they should not be the first thing offered.
       .sort((a, b) => Number(a.looksLikeSource) - Number(b.looksLikeSource) || b.series - a.series)
@@ -3669,9 +3762,13 @@ export default async function adminRoutes(app: FastifyInstance) {
 
   // ---- art review: per-series art status + candidates + bulk backfill ----
 
-  // Every series with its art status, worst-first — feeds the admin Art Review gallery.
+  // One page of series art status, worst-first — feeds the admin Art Review gallery. `filter`, `limit`, `offset`:
+  // the tab asks for the 60 its chip shows instead of all 189k rows.
   // The query lives in lib/seriesArt so a test can execute it; see the note there.
-  app.get('/api/admin/art/overview', async () => ({ content: await artOverview() }));
+  app.get('/api/admin/art/overview', async (req) => {
+    const { filter, limit, offset } = req.query as { filter?: string; limit?: string; offset?: string };
+    return artOverview({ filter: filter as any, limit: Number(limit) || undefined, offset: Number(offset) || undefined });
+  });
 
   // Art options for one series: AniList matches (banner + cover) and MangaDex covers — the admin picks one.
   app.get('/api/admin/art/candidates/:id', async (req, reply) => {
@@ -3713,7 +3810,8 @@ export default async function adminRoutes(app: FastifyInstance) {
   // to the series' names since v0.55.7). Runs in the background; poll /api/admin/art/backfill/status.
   app.post('/api/admin/art/backfill', async (req, reply) => {
     if (artJob?.running) return reply.code(409).send({ error: 'busy', message: 'A backfill is already running.' });
-    const targets = await artBackfillTargets();
+    // An admin asked: every series still missing a banner, however recently it was looked at (artBackfillTargets).
+    const targets = await artBackfillTargets({ retry: true });
     const job: ArtJob = { running: true, total: targets.length, done: 0, banners: 0, covers: 0, misses: 0, startedAt: Date.now() };
     artJob = job;
     await logAudit('art.backfill_start', { userId: userIdOf(req), detail: { count: targets.length }, req });

@@ -335,6 +335,9 @@ after another in name order, and the library scan makes them a series. The chapt
 as for every file the scan meets (see *How a chapter's number is read* below), so name them like `Chapter 12.cbz`.
 
 - A title already in the library is refused before anything is written: pick another.
+- New manually uploaded series start unmonitored. Turn on **Auto-update new chapters** in **Edit details → New chapters**
+  to enable monitoring and normal source health checks. Uploading into an existing series preserves its monitoring setting.
+  On upgrade, existing uploads without a main or followed source are unmonitored once; later changes to monitoring are kept.
 - Nothing is overwritten, and a file whose contents are not the archive its name says is refused. One refused file
   does not stop the rest.
 - ZIP/CBZ/EPUB files can be up to `UPLOAD_MAX_MB` (2 GB by default); PDF and RAR/CBR files are capped at 128 MiB because those readers load the whole file. The archive index and its first page must be readable. Uploads also stop at the download disk's `MIN_FREE_GB` floor, including uploads without a declared size.
@@ -576,8 +579,8 @@ says how many are in hand. The chips:
   the files say.
   The **Genres** field is a tag box: type a genre and press Enter, a comma, or leave the field to add it,
   Backspace on an empty field removes the last one. While you type, the genres your library already uses are
-  offered (arrow keys and Enter, or tap), and one typed in another case takes the library's spelling, so "Slice of
-  Life" is not spelled three ways.
+  offered (arrow keys and Enter, or tap). Suggestions and additions ignore capitalization and surrounding spaces
+  when comparing genres. Typing a known genre uses the library's spelling.
 - **Edit a chapter** from its row menu, if its number came out wrong. Numbers are read from the filename (see *How
   a chapter's number is read* in section 3), and a chapter scanned before v0.55.2 by the first number in it, so
   its `Vol 2 Ch 5.cbz` is chapter 2. Correcting it fixes the reading order and what gets reported to a connected
@@ -824,7 +827,35 @@ list, the *{n} not here yet* count and the list Mihon and your trackers read the
 no check needed, and nothing fetches it (the hourly check, the slow archive, *Fetch*). A chapter an unblocked
 group has also released stays, and its copy becomes that group's. **Unblock** brings the hidden chapters back
 just as fast, as chapters you can fetch. The same goes for a group blocked for every series under **Admin →
-Settings → Downloads → Scanlation groups**. A chapter already downloaded from a group you block stays on the shelf.
+Settings → Downloads → Scanlation groups**.
+
+Blocking never deletes a file by itself. When a block leaves chapters on the shelf that only blocked groups released —
+a troll upload numbered 340 on a series at 240, say — the sheet says so under the groups: *2 downloaded chapters are
+only from blocked groups. Remove them completely, as if they had never been downloaded?* (with how many readers lose
+their history on them), and the **Scanlation groups** editor asks the same for every series once you save
+([#396](https://github.com/AngeloSha/uchiyomi/issues/396)). **Remove completely** takes the file, the chapter row,
+everyone's progress, bookmarks and offline copies on it, and its read marks — as if it had never been fetched; the
+number is free again, so unblocking later makes it an ordinary chapter the sources can fetch. **Keep** leaves them:
+they stay readable, and a chapter of theirs you had already deleted stays off the series page and the list Mihon
+reads. Only a file the group's copy put in the download folder goes: a chapter an unblocked group also released, a
+file holding several chapters, and a library you built by hand are never touched.
+
+The question names the chapters it would remove (*Ch. 340, 341*, by series in the editor, the rest as *+3 more*).
+A wrong number often spreads: other groups copy it. Such a chapter qualifies once **every** group that lists it is
+blocked, and not while one unblocked group still has it. Block the last of them under **Translated by** and the sheet
+asks at once, under that group's row. The question under the groups stays too, for when you decide later.
+
+**Block group and remove…** does both from the chapter itself. It is in a downloaded chapter's **⋯** menu (or
+long-press), and in the select bar for several chapters at once. It lists every group behind the chapters, all ticked:
+the file's own group and every group that lists the same number. Untick any you want to keep. It then shows which
+chapters would go, by number, before anything happens. **Block and remove** blocks the ticked groups for this series
+only, as Block under *Translated by* does, and removes exactly the chapters it showed. If an unblocked group still has
+a chapter, it is not removed, and the button just says **Block**.
+
+It works on a chapter that was never downloaded too: a wrong number the sources list whose download keeps failing,
+because its source is down, say. It is in that row's **⋯** menu, and you can pick it in the select bar. There is no
+file to remove. Once only blocked groups list it, it leaves the series page and Mihon's list, and its failed downloads
+and read marks are cleared. Unblocking the group brings it back as an ordinary chapter.
 
 **In the series' language** (since v0.62.0). A copy known to be in another language than the series' is never
 taken, exactly like a blocked group's: a Spanish copy never fills a chapter of an English series, whichever source
@@ -1855,6 +1886,9 @@ not to you: an e-ink tablet wants E-ink, the phone beside it does not.
 - **Colour filter** (this device): *Invert* (light pages turned dark, colours kept), *Grayscale* and *E-ink* (grey with
   more contrast, and every page turn jumps instead of sliding, which e-ink screens draw badly). It is laid over the
   pages only; the reader's own cards and buttons are unchanged, and the theme works as before.
+- **Page turn animation** (this device; on until you turn it off): switch it off and every page turn, and every step down
+  the column, jumps instead of sliding, whichever colour filter is on, so colour pages stay in colour. The E-ink filter
+  jumps either way.
 - **Fit pages to my screen** (this device, since v0.74.0; off until you turn it on): each page comes at the width it is
   drawn at instead of as scanned, so a phone is not sent a 4,000 px scan to show at 400. The width is the page's as you
   see it -- the column or the screen, your zoom, a wide page split in two or turned on its side, Crop page borders -- in
@@ -2131,9 +2165,16 @@ translated once per language and kept, so reading it again costs nothing.
   version*, from the chapter list it already fetched to count them. Sources that name no groups show nothing
   there.
 - **Unnumbered galleries:** an extension may list a gallery as one chapter without a chapter number. It is
-  treated as chapter 1. If an NSFW extension lists only unnumbered parts, they are numbered from 1 in posting
-  order, oldest first when the dates establish the direction. Lists with numbered chapters and multi-part
-  non-NSFW lists keep their existing handling.
+  treated as chapter 1; a single entry numbered 0 stays chapter 0. If an NSFW extension lists two or more parts
+  and none of them has a number — or every one carries the number 0 — they are added numbered from 1 in posting
+  order, oldest first when the dates establish the direction, as a posting-ordered series (section 4, *Chapter
+  numbering*): the numbers are stored, so a part the source later deletes leaves a hole instead of renumbering
+  the chapters after it. A single entry is never treated so: it is as likely to be a prologue, and the series'
+  real chapter 1 would then be stored as 2. A gallery already in your library keeps the numbers its files have
+  (an all-zero gallery stays at chapter 0, and nothing is downloaded again); renumbering it is an admin's choice,
+  as for any series (section 4, *Chapter numbering*). Lists with numbered chapters and multi-part non-NSFW lists
+  keep their existing handling, and the add dialog says how many listed entries it is leaving out (*3 entries with
+  no chapter number will not be added*).
 - **Numbered by posting order** (since v0.49.0): when the source gives many different posts one chapter number — the
   Webtoons extension on a series posted in parts — a note under the chapter count says so, and why (*Webtoons gives
   many different posts the same chapter number (73 posts are all numbered 7).*), with the two readings side by side,
@@ -2293,7 +2334,9 @@ cooldown (if a site rate-limited you after heavy downloading); **Turn off** or *
 series use it (they get no new chapters from it until you turn it back on; nothing is deleted); and **Remove** for a
 site you added, refused while it is still some series' main source (replace it first). **Used by 195 series ›**
 opens the Library filtered to them. Then what its kind has: an extension's languages, settings, **Update** and
-**Remove extension**; MangaDex's languages; a site's address, with **Update address**, and its **Language**.
+**Remove extension**; MangaDex's languages; a site's address, with **Update address**, and its **Language**; a
+source pack's **Settings**, for the options the pack declares (a value saved there wins; **Reset** returns the field
+to the pack's own environment or `.uchi.env`).
 
 An extension's source in every language reads *All languages, mixed* (it read *Multiple languages*, and in
 **Languages** *All languages*, which looked like a switch for all of them): it lists the chapters of every language
@@ -2542,7 +2585,10 @@ previous cookie is valid (up to 7 days) — revoke the old token instead. Reads 
 do not count towards streaks or Wrapped. Tachimanga's *enhanced tracking* is reported by a contributor to
 work against this too; it was not tested here. The extension's **WebView** opens Uchiyomi itself: on the source, the
 library; on a series, its series page; on a chapter, the reader at that chapter (since v0.90.0, #312; before, all three
-opened the library). Sign in once inside the WebView. The full list of what is and is not carried is in
+opened the library). Sign in once inside the WebView. Current versions of the extension browse and search
+with Komga 1.19's list API; Uchiyomi answers it since this release (#452). On an older server the source view
+fails with *HTTP 404* while chapters you already added still open. A read state, tag or author filter on the
+*Books* type shows *HTTP 400*: only the library filter narrows a chapter list here. The full list of what is and is not carried is in
 [docs/extensions.md](extensions.md#komga-compatible-api).
 
 ## 8. The admin panel
@@ -2591,6 +2637,11 @@ front of every post.)
 Since v0.55.10 a chapter stitched into one or two long strips (its images together at least ten times as tall as they
 are wide) is a whole chapter, not a short one: Health measures such a chapter's pages once, as the reader does, and
 leaves it off the short-chapter card. A placeholder, an ad or a credits banner is still listed.
+
+A series whose chapters are mostly one or two pages (at least 80% of five or more, such as a web comic posted as single
+images) is judged by its own pattern: short is normal there, so none of its chapters is listed, new ones included, and
+the card counts them instead (*40 chapters left out from series where short chapters are normal*). One short chapter in
+a series of normal chapters is still a finding.
 
 Since v0.41.0 every finding also carries the key that fixes it, and most of them fix themselves overnight
 without you pressing anything. Since v0.48.3:
@@ -4059,6 +4110,8 @@ not say when a session ends; when the row says the token no longer works, run th
 MangaUpdates only, never to Uchiyomi. Uchiyomi asks MangaUpdates at most once a second, whoever is asking.
 
 ## 11. Install as an app & offline
+
+In compatible [iOS wrappers](IOS.md), navigation uses the Duo's system side rail, including when folded, with Uchiyomi's own icons, rounded selection tiles and your chosen accent colour. Regular iPhones keep the web app's navigation. **More** opens the secondary destinations. Navigation disappears while reading; browser and Home Screen PWA navigation stay unchanged.
 
 Uchiyomi is a **PWA**. In your browser's menu choose **Install app** (or "Add to Home Screen" on mobile) to get a
 standalone, full-screen app icon; **Profile → Settings → This device → Install Uchiyomi** offers the same, with the

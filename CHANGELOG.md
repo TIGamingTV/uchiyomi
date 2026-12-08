@@ -1,5 +1,106 @@
 # Changelog
 
+## v0.111.0 — 2026-12-08
+
+**MangaDex covers load again, a page turn can be instant, a zoomed webtoon pans sideways, a chapter downloaded during a library scan shows up at once, and source packs get settings of their own, an Auto Update switch and whole-archive chapters.**
+
+### Reader
+
+- A switch in the reader's settings turns the page-turn animation off, so every turn and column step jumps straight there ([#462](https://github.com/AngeloSha/uchiyomi/pull/462), **harshbhx**, for [#461](https://github.com/AngeloSha/uchiyomi/issues/461) by **Lrdnykon**). It stays on unless you switch it off, and e-ink still always jumps.
+- A zoomed webtoon column can be dragged sideways with a finger, not only up and down ([#496](https://github.com/AngeloSha/uchiyomi/pull/496), **ziubelluu**).
+
+### Library
+
+- A chapter downloaded while a library scan is running is indexed straight away. It could wait as "on disk but not in the library" until the next full scan ([#469](https://github.com/AngeloSha/uchiyomi/pull/469), **Baine**).
+- An adult gallery whose posts are all numbered 0 is numbered 1, 2, 3… by posting order when it is added, and keeps those numbers as parts come and go ([#470](https://github.com/AngeloSha/uchiyomi/pull/470), **Baine**). A single post is never taken for a gallery, and series already in your library keep their numbers.
+- The Edit details genre box no longer offers the same genre twice in different spellings, and adding a known genre uses your library's spelling ([#503](https://github.com/AngeloSha/uchiyomi/pull/503), **Calvin-Davidson**).
+
+### Sources
+
+- MangaDex covers load again: its image server had started refusing the browser user-agent sent with them ([#475](https://github.com/AngeloSha/uchiyomi/pull/475), **Baine**).
+- A source pack can declare settings an admin fills in on its sheet (secrets are stored sealed), and every pack source has an **Auto Update** switch that keeps unattended updates off it ([#481](https://github.com/AngeloSha/uchiyomi/pull/481), **Baine**).
+- A source pack can hand over a chapter as the site's own archive. It is checked before anything is stored: at most 2,000 entries and 128 MiB, plain file names only, no links ([#477](https://github.com/AngeloSha/uchiyomi/pull/477), **Baine**).
+- A source pack can fetch through an HTTP proxy of its choosing ([#482](https://github.com/AngeloSha/uchiyomi/pull/482), **Baine**).
+
+### Admin
+
+- Stats, Health's source counts, the Art tab and the Libraries dialog stop walking the whole library on every request, and the Art tab loads in pages ([#471](https://github.com/AngeloSha/uchiyomi/pull/471), **Baine**).
+
+### Faster on phones
+
+- Offline badges read the downloads store once per page, and Home refetches only after a scan ran ([#476](https://github.com/AngeloSha/uchiyomi/pull/476), **MiguelLopesDel**). Keep reading moves as soon as a chapter's progress is saved.
+
+### Upgrading
+
+- The embedded database is sized to its machine instead of Postgres's toy defaults ([#472](https://github.com/AngeloSha/uchiyomi/pull/472), **Baine**): `shared_buffers` a quarter of the memory (the container's limit when it has one; 128MB–1GB), `effective_cache_size` half (512MB–4GB), `work_mem` an eighth of `/dev/shm` (4–32MB). `PG_SHARED_BUFFERS`, `PG_WORK_MEM` and `PG_EFFECTIVE_CACHE_SIZE` pin them, and they win over the same settings in the data directory's `postgresql.conf`. See [CONFIGURATION](docs/CONFIGURATION.md).
+- Failed-attempt limits trip one attempt earlier, with the rate-limit security fix in the server's dependency updates: after ten bad Komga API keys from one address, that address waits out the window even with a good key.
+- Two additive migrations (a column and a table); nothing is rewritten. The Umbrel package pins the published v0.110.0. Dependency updates for the server, web app and desktop app are included (Next.js 16.5, Electron 45.6, web-push 4).
+
+## v0.110.0 — 2026-12-06
+
+**Health stops flagging web comics whose chapters are always one image, a double spread zooms as one picture, Discover's Newest wall keeps going past page 5, and a blocked group's chapters can be removed for good.**
+
+### Short chapters that are a series' normal
+
+- Health listed every one-page chapter of a web comic that is posted as single images, thousands of them, and more with each update ([#495](https://github.com/AngeloSha/uchiyomi/issues/495), **MelanieTanaka**). A series whose chapters are mostly one or two pages (at least 80% of five or more) is now judged against its own pattern: its short chapters, new ones included, are left out, and the card says how many. A normal series with one short chapter is still listed, and chapters stitched into long strips never count as short.
+
+### Reader
+
+- Zooming a Double spread enlarged each page around its own centre, so the pages covered each other at the gutter ([#483](https://github.com/AngeloSha/uchiyomi/issues/483), **cdiloreto**). The spread now zooms and pans as one picture.
+
+### Discover
+
+- **Newest** stopped at five pages per source ([#491](https://github.com/AngeloSha/uchiyomi/issues/491), **salire123**). It now keeps loading while a source has new rows, up to 50 pages.
+- A title without its subtitle is recognised as one you already have when the creator matches too ([#490](https://github.com/AngeloSha/uchiyomi/pull/490), **Baine**).
+
+### Translation groups
+
+- Blocking a group can now remove its downloaded chapters completely, after a confirmation that says how many go ([#466](https://github.com/AngeloSha/uchiyomi/pull/466), **TIGamingTV**), and a chapter's own menu can block its groups and remove it in one step ([#480](https://github.com/AngeloSha/uchiyomi/pull/480), **TIGamingTV**).
+
+### Manual uploads
+
+- Uploaded series are no longer watched for updates they can never get, so Health stops warning about their sources ([#494](https://github.com/AngeloSha/uchiyomi/pull/494)), and a long file name keeps its extension ([#493](https://github.com/AngeloSha/uchiyomi/pull/493), **Calvin-Davidson**).
+
+### Faster lists
+
+- List responses run their lookups together instead of one after another ([#473](https://github.com/AngeloSha/uchiyomi/pull/473)), and collapsed search joins reading data only when the sort needs it ([#479](https://github.com/AngeloSha/uchiyomi/pull/479), **Baine**).
+
+### Translations
+
+- Portuguese (Brazil) for the Keep reading controls ([#484](https://github.com/AngeloSha/uchiyomi/pull/484), **jepharaujo**).
+
+### Upgrading
+
+- A one-time step turns off update watching for uploaded series that have no source. The Umbrel package pins the published v0.109.0. Dependency updates for the server and desktop app are included.
+
+## v0.109.0 — 2026-11-23
+
+**The Duo's side dock wears Uchiyomi's own look, Komga apps can browse with filters, big libraries scan further and faster, and cover-title extraction matches more logos.**
+
+### Themed navigation in the Duo dock
+
+- On the iPhone Duo's side layout, the navigation dock now draws Uchiyomi's own icons, colours and selection marker instead of plain system glyphs ([#443](https://github.com/AngeloSha/uchiyomi/pull/443), **nVitius**). Phones, other layouts and the web app are unchanged.
+
+### Komga apps
+
+- The Komga-compatible API answers `POST /api/v1/series/list` and `POST /api/v1/books/list`, the filtered lists the Komga extension browses with ([#453](https://github.com/AngeloSha/uchiyomi/pull/453), **TIGamingTV**). Each reader still sees only what they may: private series, age limits and library access apply as on every other Komga route.
+
+### Library scans
+
+- The scan's folder lookup has its own index, which saves a database scan per folder on large libraries ([#463](https://github.com/AngeloSha/uchiyomi/pull/463), **Baine**).
+- The walk stops at 500,000 folders instead of 200,000, and `LIBRARY_MAX_DIRS` raises it further ([#459](https://github.com/AngeloSha/uchiyomi/pull/459), **Baine**).
+- Adding a series whose folder the scanner had already found (an add cut off by a restart, or a folder already on disk) now links it to its source instead of answering "already in library" ([#465](https://github.com/AngeloSha/uchiyomi/pull/465), **Baine**).
+- Home's hero no longer waits for its title logo lookups ([#460](https://github.com/AngeloSha/uchiyomi/pull/460), **Baine**).
+
+### Cover-title extraction
+
+- A logo whose words are joined by a hyphen, underscore or dot (LIAR-GAME) matches its title, and an author credit beside the title no longer lowers its confidence; it still sends the cut for review ([#457](https://github.com/AngeloSha/uchiyomi/pull/457), **Baine**).
+- The worker uses a GPU when its image has CUDA PyTorch (`TITLE_EXTRACTOR_DEVICE` overrides) ([#455](https://github.com/AngeloSha/uchiyomi/pull/455)), and slower hosts can give it more time and threads with `TITLE_EXTRACTOR_TIMEOUT_MS` and `INFERENCE_THREADS` ([#454](https://github.com/AngeloSha/uchiyomi/pull/454), **Baine**).
+
+### Upgrading
+
+- One new database index is built on the first start; on a very large library this takes a few seconds. The Umbrel package pins the published v0.108.1. Dependency updates for the server, web and desktop app are included.
+
 ## v0.108.1 — 2026-11-14
 
 **Title logos arrive without the written title flashing first, and Find missing chapters writes chapter numbers as they are.**

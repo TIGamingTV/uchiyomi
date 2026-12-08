@@ -4,15 +4,43 @@
 // install with no sources mounted is the legal, scraper-free default.
 import { readdirSync } from 'fs';
 import { join } from 'path';
-import { UNNUMBERED, unnumberedOf, type SourceAdapter, type SourceChapter, type SourceHost } from './types';
+import { GALLERY, UNNUMBERED, galleryOf, unnumberedOf, type SourceAdapter, type SourceChapter, type SourceHost } from './types';
 import { cfGet, cfPost, cfSession } from './flaresolverr';
+import { ProxyAgent, Dispatcher1Wrapper } from 'undici';
 import { learnImageHosts } from './imageHosts';
+import { validatePreferences } from './preferences';
 
 const registry = new Map<string, SourceAdapter>();
 /** The ids a source pack in SOURCES_DIR registered (v0.54.0): what the sources overview calls a pack's source. */
 const fromPack = new Set<string>();
 // host services injected into a plugin's register(host) so plugins never import core internals by path.
-const host: SourceHost = { cfGet, cfPost, cfSession };
+// One ProxyAgent per proxy URL, so a pack that fetches per request does not build a new connection pool each time.
+// ⚠️ Node's own fetch, not the package's: the package's fetch sends a global FormData as "[object FormData]" and
+// answers with its own Response class. Node 24's fetch takes the v1 handler API, hence the wrapper, and HTTP/1.1 only
+// for the content-encoding reason publicConnection.ts gives.
+const proxyAgents = new Map<string, Dispatcher1Wrapper>();
+const agentFor = (proxy: string) => {
+  let agent = proxyAgents.get(proxy);
+  if (!agent) { agent = new Dispatcher1Wrapper(new ProxyAgent({ uri: proxy, allowH2: false })); proxyAgents.set(proxy, agent); }
+  return agent;
+};
+const host: SourceHost = {
+  cfGet, cfPost, cfSession,
+  proxyFetch: (proxy, url, init) => fetch(url, { ...init, dispatcher: agentFor(proxy) as unknown as NonNullable<RequestInit['dispatcher']> }),
+  // Only the values saved in Admin → Sources, for the settings the adapter declared: a key never saved is absent,
+  // so a pack's own environment/file fallback still applies. Read per call; no reload after a settings change.
+  // ⚠️ Loaded here, on a pack's first ask, never at the top of this file: lib/sourceSettings.ts pulls in the database
+  // and secretbox, both of which load env.ts, which exits the process without a DATABASE_URL. Everything that
+  // registers a source imports this loader, the pure unit tests among them (pace, partialChapter, pageConcurrency,
+  // archivePacing), and a top-level import took every one of them down. test/sourcePreferences.test.ts holds it.
+  // `require`, not `await import()`: under module node16 tsc keeps an import() as it is, and Node's ESM resolver
+  // then looks for `../sourceSettings` with no `.js` in dist/ and fails every pack's settings read.
+  settings: async (id) => {
+    const { readSourceSettings } = require('../sourceSettings') as typeof import('../sourceSettings');
+    const { values } = await readSourceSettings(id, registry.get(id)?.preferences ?? []);
+    return Object.fromEntries(values);
+  },
+};
 
 function isAdapter(x: any): x is SourceAdapter {
   return !!x && typeof x.id === 'string' && typeof x.name === 'string' &&
@@ -34,6 +62,9 @@ export const fileableChapters = (list: SourceChapter[]): SourceChapter[] => {
   // or destructive cleanup can mistake a dropped/unnumbered chapter for a proven absence on the retained source.
   const dropped = unnumberedOf(list) + list.length - out.length;
   if (dropped > 0) Object.defineProperty(out, UNNUMBERED, { value: dropped });
+  // Same for GALLERY (lib/sources/types.ts): the add numbers a gallery by posting order, and losing the mark
+  // here would add it by its adapter-assigned 1..n, or with every part at 0, as if the source had said so.
+  if (galleryOf(list)) Object.defineProperty(out, GALLERY, { value: true });
   return out;
 };
 
@@ -58,6 +89,15 @@ export function registerAdapter(a: SourceAdapter): boolean {
   // loses the numbers the library cannot file.
   learnImageHosts(a);
   fileableOnly(a);
+  // A pack's settings screen: one bad declaration is dropped, never the source (preferences.ts).
+  if (a.preferences !== undefined) {
+    const declared = Array.isArray(a.preferences) ? a.preferences : [];
+    const clean = validatePreferences(declared);
+    if (clean.length !== declared.length) {
+      console.warn(`[sources] ${a.id}: ignored ${declared.length - clean.length} invalid setting declaration(s)`);
+    }
+    try { a.preferences = clean; } catch { /* a frozen adapter keeps its own declarations */ }
+  }
   registry.set(a.id, a);
   return true;
 }

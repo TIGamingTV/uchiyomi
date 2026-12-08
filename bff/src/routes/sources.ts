@@ -8,7 +8,7 @@ import { withoutHiddenDiscover } from '../lib/discoveryHub';
 import { actsAsAdmin, authenticate, userIdOf, roleOf } from '../lib/auth';
 import { getSource, listSources, isSwAdapterId, SW_PREFIX, swAdapterId, withTimeout } from '../lib/sources';
 import { MANGADEX_GROUP } from '../lib/sources/mangadex';
-import { supportsCreatorSearch, type SourceAdapter, type SourceSeries, type SourceChapter } from '../lib/sources/types';
+import { supportsCreatorSearch, unnumberedOf, type SourceAdapter, type SourceSeries, type SourceChapter } from '../lib/sources/types';
 import { chapterFileRel, sanitize, type DownloadInput } from '../lib/downloader';
 import { downloadWithFallback } from '../lib/chapterFallback';
 import { selectChapters, type ChapterFrom } from '../lib/selectChapters';
@@ -756,7 +756,9 @@ export function startDownloadJob(input: DownloadJobInput, reserved?: DownloadJob
             j.partial = (j.partial ?? 0) + 1;
             tell(j, say('job.partial', { number: ch.number, n: out.missing.length }));
           }
-          if (j.done % 5 === 0) await persistScan().catch(logScanError);
+          // This folder, not the library: a full pass is hours on a large library, and until it reaches this
+          // folder the series has no row -- Discover offers it again, and adding it again finds the file on disk.
+          if (j.done % 5 === 0) await persistScan(folder).catch(logScanError);
         }
         await settle(ch, true);
       } else if (out.kind === 'skipped') {
@@ -839,7 +841,9 @@ export function startDownloadJob(input: DownloadJobInput, reserved?: DownloadJob
     }
     // Settled BEFORE the scan, so a copy the hook puts back is on disk when the scanner looks.
     for (const ch of chapters) if (!settled.has(ch)) await settle(ch, false);
-    await persistScan().catch((e) => console.warn(`[download] ${folder}: the library scan after the job threw: ${(e as Error)?.message || e}`));
+    // This folder, not the library (see persistScan): the row must exist before the check below reads it, and
+    // on a large library a full pass is hours away.
+    await persistScan(folder).catch((e) => console.warn(`[download] ${folder}: the library scan after the job threw: ${(e as Error)?.message || e}`));
     // On disk and still not in the library after that scan: the file is there and the scanner did not index it.
     // Said on the card, because a Fetch that ends in a second with nothing added looks exactly like a Fetch that
     // worked (#109). EVERY chapter this job put there -- landed or found already on disk -- and by its FILE:
@@ -903,8 +907,8 @@ export type { MatchConfidence };
  * language each is in, so `owned` below can answer for this source's language. On the server, not the viewer: whether
  * adding this would be a second copy is a property of the server (the add route's duplicate check reads it the same way).
  */
-function heldOf(idx: LibraryIndex, item: { title: string; sourceId: string }, source: string): Held[] {
-  return heldFor(idx, { source, sourceId: item.sourceId, title: item.title });
+function heldOf(idx: LibraryIndex, item: { title: string; sourceId: string; author?: string | null }, source: string): Held[] {
+  return heldFor(idx, { source, sourceId: item.sourceId, title: item.title, author: item.author });
 }
 
 /** One series per id, in the order found: a card's providers may point at the same series more than once. */
@@ -916,14 +920,14 @@ const uniqueHeld = (all: Held[]): Held[] => all.filter((h, i) => all.findIndex((
  * language (`owned`: browsing leaves those out, search marks them). Names nobody has looked up yet are queued for the
  * online lookups, which never hold this answer up. A library that cannot be read is an empty one, as it always was here.
  */
-async function decorate<T extends { title: string; sourceId: string }>(items: T[], source: string, ctx: ViewCtx) {
+async function decorate<T extends { title: string; sourceId: string; author?: string | null }>(items: T[], source: string, ctx: ViewCtx) {
   const idx = await libraryIndex(ctx).catch(() => noIndex());
   const may = await nameableFor(idx, ctx);
   noteTitles(items.map((r) => r.title));
   return items.map((r) => {
     const held = heldOf(idx, r, source);
     const seen = held.filter((h) => may(h.id));
-    return { ...r, ...owned(held, source, seen), work: workOf(idx, { source, sourceId: r.sourceId, title: r.title }, seen), owned: held.length > 0 };
+    return { ...r, ...owned(held, source, seen), work: workOf(idx, { source, sourceId: r.sourceId, title: r.title, author: r.author }, seen), owned: held.length > 0 };
   });
 }
 
@@ -1651,7 +1655,10 @@ export async function addSeriesFromSource(opts: {
     });
     return typeof r === 'object' ? { lang: r.lang, workId: r.workId } : { lang: edition.lang, unlinked: r };
   };
-  if (existing && !existing.deleted_at) {
+  // A shelf with no source is not this add already done: the scanner mints one from a folder whose add was cut off
+  // (a restart, a crash) or that was already on disk, and "already in library" would leave it sourceless for good --
+  // no floor, no listing, no sweep. It falls through, and the writes below link it and fetch what the folder lacks.
+  if (existing && !existing.deleted_at && existing.source_id) {
     // The edition's own folder, already here: added again, or left on its own by an unlink. It is that edition.
     const linked = await linkHere(existing.id);
     // Added again by someone (#223): their intent is the same as a first add's, and its links are already here.
@@ -1705,7 +1712,7 @@ export async function addSeriesFromSource(opts: {
       // from a site that names the series differently made a second copy of it. Reintroduce by dropping this: "a series
       // you hold under another name is a duplicate" in discoverIdentity.int.test.ts adds the second copy.
       const idx = await libraryIndex(scope.visibility === 'private' ? await viewCtxFor(scope.ownerUserId) : undefined).catch(() => null);
-      const ids = idx ? heldFor(idx, { source: source!, sourceId: sourceId!, title }).map((h) => h.id) : [];
+      const ids = idx ? heldFor(idx, { source: source!, sourceId: sourceId!, title, author: series?.author }).map((h) => h.id) : [];
       if (ids.length) {
         dup = await scopedOne<{ id: string; title: string; source: string }>(
           `SELECT id, title, source FROM lib_series
@@ -1778,8 +1785,9 @@ export async function addSeriesFromSource(opts: {
    * The next sweep (or a person fetching from the series page) creates the folder through the downloader's
    * mkdir, and persistScan then finds the row by folder.
    *
-   * ⚠️ A row this folder already has is REVIVED, not shadowed. `existing` reaches this point only when the
-   * row was deleted and the check above has just un-deleted it -- and the unique index is (library_id,
+   * ⚠️ A row this folder already has is REVIVED, not shadowed. `existing` reaches this point when the row was
+   * deleted and the check above has just un-deleted it, or when it holds no source at all (a shelf the scanner
+   * minted) -- and the unique index is (library_id,
    * folder), so a plain INSERT answered 23505 for a series removed from the library and added back as
    * "nothing yet", AFTER the un-delete had already put it back: the dialog read "Add failed. Try another
    * source." for a series that was in the library again, and the next tap read "already in library". The
@@ -2130,7 +2138,8 @@ export async function addSeriesFromSource(opts: {
     }
     const j0 = jobs.get(folder); if (j0) j0.done = 1;
     let runArchive: AddResult['archive'];
-    await persistScan().catch(logScanError);
+    // This folder, not the library: an inline add must not wait for a full pass to reach it (see persistScan).
+    await persistScan(folder).catch(logScanError);
     await setBookDates(folder, selected).catch(() => {});
     await setBookMeta(folder, landed).catch(() => {});
     // The numbering before the routing below, as on the branch above: routed means numbered.
@@ -2210,7 +2219,7 @@ export async function addSeriesFromSource(opts: {
               j.partial = (j.partial ?? 0) + 1;
               tell(j, say('job.partial', { number: ch.number, n: out.missing.length }));
             }
-            if (j.done % 5 === 0) await persistScan().catch(logScanError);
+            if (j.done % 5 === 0) await persistScan(folder).catch(logScanError);
           }
           continue;
         }
@@ -2219,7 +2228,7 @@ export async function addSeriesFromSource(opts: {
           // alternate source the latter leaves every remaining chapter nowhere to go, so stop at one strike.
           if (out.why === 'on_disk') {
             onDisk.push(ch.number);
-            if (j) { j.done++; if (j.done % 5 === 0) await persistScan().catch(logScanError); }
+            if (j) { j.done++; if (j.done % 5 === 0) await persistScan(folder).catch(logScanError); }
             continue;
           }
           if (j) {
@@ -2259,7 +2268,7 @@ export async function addSeriesFromSource(opts: {
         if (j) tell(j, say('job.failed', { n: failures, error: String(out.err?.message || out.err).slice(0, 120) }));
       }
       noteLeft();
-      await persistScan().catch(logScanError);
+      await persistScan(folder).catch(logScanError);
       await setBookDates(folder, selected).catch(() => {});
       await setBookMeta(folder, landed).catch(() => {});
       const j = jobs.get(folder);
@@ -3719,7 +3728,7 @@ export default async function sourceRoutes(app: FastifyInstance) {
     const may = await nameableFor(idx, vc(req));
     noteTitles([...ans.per.values()].flatMap((c) => c.items.map((r) => r.title)));
     const keyOf = (r: DiscoverItem) => {
-      const it = { source: r.source, sourceId: r.sourceId, title: r.title };
+      const it = { source: r.source, sourceId: r.sourceId, title: r.title, author: r.author };
       return workOf(idx, it, heldFor(idx, it).filter((h) => may(h.id)));
     };
     // A selected provider's next page starts after its whole first page. Capping this at 30 when the
@@ -3727,7 +3736,7 @@ export default async function sourceRoutes(app: FastifyInstance) {
     const groups = groupByTitle(ans.per, order, ask.length === 1 ? 100 : 30, rated, keyOf);
     return {
       content: groups.map((g) => {
-        const held = uniqueHeld(g.providers.flatMap((p) => heldFor(idx, { source: p.source, sourceId: p.sourceId, title: p.title })));
+        const held = uniqueHeld(g.providers.flatMap((p) => heldFor(idx, { source: p.source, sourceId: p.sourceId, title: p.title, author: p.author })));
         return { ...ownedGroup(g, held.length ? held : undefined, held.filter((h) => may(h.id))), owned: held.length > 0 };
       }),
       ...rest,
@@ -4190,6 +4199,9 @@ export default async function sourceRoutes(app: FastifyInstance) {
       genres: series?.genres || [], status: series?.status || '',
       author: series?.author || '',
       count: chosen.length, first: nums.length ? Math.min(...nums) : null, last: nums.length ? Math.max(...nums) : null,
+      // Listed by the source, not taken by the add: a gallery with parts and no numbers on a non-adult source
+      // (docs/USAGE.md, "Galleries"). Said out loud before the add instead of surfacing later as a Health count.
+      unnumbered: unnumberedOf(raw),
       groups: groupStats(chapters.map((c) => ({ number: c.number, groups: groupsOf(c), scanlator: c.scanlator, publishedAt: c.publishedAt, lang: c.lang, source })), []),
       versions,
       numbering,

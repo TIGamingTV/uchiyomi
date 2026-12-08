@@ -469,7 +469,11 @@ export const DL_ROOT = process.env.DL_ROOT || '/library-dl';
 const MAX_DEPTH = Number(process.env.LIBRARY_MAX_DEPTH) || 6;
 /** For the downloads census (lib/downloadCensus.ts): a folder deeper than this is one the scan never looks in. */
 export const SCAN_MAX_DEPTH = MAX_DEPTH;
-const MAX_DIRS = 200_000; // a pathological mount stops the scan rather than the process
+// A pathological mount stops the scan rather than the process. 200k turned out to be a real library, not a
+// pathological one: a collection of 45k series plus one 144k-folder import passed the cap inside a single
+// top-level folder, and every folder the walk had not reached yet stayed invisible -- indexed on no scan at
+// all, with only the `limit` walk issue to say so. Set LIBRARY_MAX_DIRS to raise it further.
+const MAX_DIRS = Number(process.env.LIBRARY_MAX_DIRS) || 500_000;
 
 // Never library content. @eaDir is the one that matters: Synology fills it with generated thumbnails, and
 // listChapters() already counts it as a chapter folder, so today every series on a Synology has a phantom
@@ -822,6 +826,13 @@ let lastScan: ScanReport | null = null;
  * nothing. Null until the first scan since the server started.
  */
 export const lastScanReport = (): ScanReport | null => lastScan;
+/**
+ * The error the last pass threw on a downloads folder, by folderRel, until a pass indexes it. A restricted pass
+ * (a download's own folder) writes no report, so the job card's reason and Health would otherwise have nothing
+ * to name; the report's `skipped` says the same for a full pass.
+ */
+const refusals = new Map<string, string>();
+export const scanRefusal = (folderRel: string): string | null => refusals.get(folderRel) ?? null;
 
 export type ScanResult = { series: number; books: number; ms: number; skipped: number };
 let scanning: Promise<ScanResult> | null = null;
@@ -872,6 +883,40 @@ async function notSetAside(root: string, folderRel: string, folderAbs: string, f
 }
 
 /**
+ * Folders a download asked the NEXT pass to index (v0.108.2): a series added while a full pass is walking the
+ * library has no row until another pass reaches it, and a pass is hours on a large library -- so Discover kept
+ * offering it as addable and a second add found the file on disk and did nothing. `persistScan(folder)` takes
+ * the next pass down to that folder alone; a full pass already walking lists it again and indexes it between two
+ * of its own folders, and carries on -- stopping for it would let a download queue cut a full pass short all day,
+ * and the folders added by hand would never be reached.
+ *
+ * Each folder is kept with the number of its latest request (`asks`), until a turn whose listing was taken after
+ * that request has ended: a folder asked for twice before its turn is indexed once.
+ */
+const wanted = new Map<string, number>();
+/**
+ * Folder requests so far. A listing taken when this was n has seen every file a caller wrote before request n --
+ * the caller writes, then asks -- and nothing about a file written for request n + 1.
+ */
+let asks = 0;
+/** A full pass was asked for while a restricted one was queued: it still runs, once, after it. */
+let fullWanted = false;
+/** Callers waiting for one folder, each with its request's number (see `folderSeen`). */
+const folderWaits = new Map<string, Array<{ ask: number; done: () => void; fail: (e: unknown) => void }>>();
+/**
+ * A turn of `folderRel` has ended -- indexed, refused (the refusal is in `refusals` for the job card), or nothing
+ * there to index -- and its listing was taken when `asks` was `seen`: every caller that asked by then is answered.
+ * One that asked after is not: the turn may have listed the folder before its file landed.
+ */
+function folderSeen(folderRel: string, seen: number): void {
+  const waiting = folderWaits.get(folderRel) ?? [];
+  const later = waiting.filter((w) => w.ask > seen);
+  if (later.length) folderWaits.set(folderRel, later); else folderWaits.delete(folderRel);
+  if ((wanted.get(folderRel) ?? Infinity) <= seen) wanted.delete(folderRel);
+  for (const w of waiting) if (w.ask <= seen) w.done();
+}
+
+/**
  * Scan every root into lib_series/lib_books. One scan at a time.
  *
  * ⚠️ A caller that arrives while a scan is running waits for ONE more scan after it, never for the running
@@ -881,11 +926,46 @@ async function notSetAside(root: string, folderRel: string, folderAbs: string, f
  * two scans racing one folder is how a series gets minted twice.
  * Reintroduce by returning `scanOnce()` every time: "requests during a scan share one follow-up" in
  * scanResilience.int.test.ts finds three scans and a follow-up that is not the same promise.
+ *
+ * `only` is a folder the caller just wrote (lib_books.root, so relative to DL_ROOT): the next pass indexes that
+ * folder instead of walking both roots, and a full pass in flight lists it again and indexes it between two of its
+ * own folders, without stopping. A full request that arrived meanwhile is not lost -- it runs after (see `fullWanted`).
+ * ⚠️ The same rule as above, for one folder: the caller is answered by a turn whose listing was taken AFTER it
+ * asked, never by the running pass's own turn of that folder -- the walk listed it before the chapter landed, and
+ * may have indexed it too. Reintroduce by answering a folder the pass has visited: "a folder the running pass
+ * already indexed is listed again when a download asks" in scanResilience.int.test.ts finds chapter 2 missing.
  */
-export function persistScan(): Promise<ScanResult> {
+export function persistScan(): Promise<ScanResult>;
+export function persistScan(only: string): Promise<void>;
+export function persistScan(only?: string): Promise<ScanResult | void> {
+  const ask = only ? ++asks : 0;
+  if (only) wanted.set(only, ask); else fullWanted = true;
   if (!scanning) {
-    scanning = tracked(scanOnce()).finally(() => { scanning = null; });
+    let failed: { e: unknown } | null = null;
+    scanning = tracked(scanOnce()).catch((e: unknown) => { failed = { e }; throw e; }).finally(() => {
+      scanning = null;
+      // ⚠️ A pass that failed outright answers every folder caller with its error, as it answers the caller that
+      // started it, and queues nothing: a database that is down would otherwise start a pass for the folders still
+      // waiting, fail, and start the next, for ever.
+      if (failed) {
+        const waiting = [...folderWaits.values()].flat();
+        folderWaits.clear();
+        wanted.clear();
+        for (const w of waiting) w.fail(failed.e);
+        return;
+      }
+      // A folder asked for after the pass's last folder: one more pass for it, unless a follow-up is already
+      // queued -- that one takes it too.
+      if (wanted.size && !again) void persistScan([...wanted.keys()][0]).catch(() => {});
+    });
     return scanning;
+  }
+  // A folder the caller just wrote is answered when the running pass has indexed it, not when the pass ends:
+  // a full pass is hours on a large library, and the job card asks right after its chapter landed.
+  if (only) {
+    return new Promise<void>((done, fail) => {
+      folderWaits.set(only, [...(folderWaits.get(only) ?? []), { ask, done, fail }]);
+    });
   }
   // `scanning ??`: by the time this runs the scan it waited for has ended, so a scan running NOW was started
   // after every caller sharing this follow-up made its call -- a caller that asked again the moment its own scan
@@ -935,7 +1015,25 @@ export async function withScansHeld<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+/** One folder's walk result, for a pass taken down to what a download just wrote (persistScan's `only`). */
+async function walkOneFolder(folderRel: string): Promise<WalkResult> {
+  const folderAbs = join(DL_ROOT, folderRel);
+  const listing = await listDir(folderAbs);
+  if (listing.error) return { found: [], issues: [], sharedIds: 0 };
+  const chapters = await listChapters(folderAbs, { fsx: nodeFs, listing });
+  if (!chapters.length) return { found: [], issues: [], sharedIds: 0 };
+  return {
+    found: [{ folderRel, folderAbs, source: folderRel.split('/').slice(-2, -1)[0] || 'Library', chapters }],
+    issues: [], sharedIds: 0,
+  };
+}
+
 async function scanOnce(): Promise<ScanResult> {
+  // A full request outranks a folder one: a full pass indexes the folder too, the moment it is between two folders
+  // (takeAsked below). Either way a folder leaves `wanted` when its turn ends (folderSeen), not here.
+  const full = fullWanted || !wanted.size;
+  fullWanted = false;
+  const only = full ? [] : [...wanted.keys()];
   const held = hold;
   progress = { startedAt: new Date().toISOString(), phase: held ? 'waiting' : 'walking', done: 0, total: 0 };
   if (held) await held.catch(() => undefined);
@@ -965,21 +1063,36 @@ async function scanOnce(): Promise<ScanResult> {
   // The walk reports rather than throws; the catch is the last word: a walk that fails outright costs its root,
   // named, never the scan.
   const walks: Array<{ root: string; label: 'library' | 'downloads' } & WalkResult> = [];
-  // Each root watched for in the other's walk (v0.52.0, #134): Health says so when one is met inside the other.
-  const marks = new Map([[LIBRARY_ROOT, await rootMark(DL_ROOT).catch(() => null)], [DL_ROOT, await rootMark(LIBRARY_ROOT).catch(() => null)]]);
-  for (const root of [LIBRARY_ROOT, DL_ROOT]) {
-    const label = root === DL_ROOT ? 'downloads' as const : 'library' as const;
-    walks.push({
-      root, label,
-      ...(await findSeriesDirs(root, nodeFs, process.platform, marks.get(root) ?? null).catch((e): WalkResult => ({
-        found: [], sharedIds: 0, issues: [{ folder: '', reason: 'unreadable', detail: `the walk failed: ${errCode(e)}`, params: { failed: errCode(e) } }],
-      }))),
-    });
+  /** The requests the walk's listings have seen: every one made before it began (see `asks`). */
+  const walkSeen = asks;
+  if (only.length) {
+    // A pass a download asked for: its folder, not the library. Downloads land under DL_ROOT (lib_books.root).
+    // One walk, so the loop below finds a folder's turn where it finds every downloads folder's.
+    const found: FoundSeries[] = [];
+    for (const folderRel of only) {
+      const one = (await walkOneFolder(folderRel)).found[0];
+      // Nothing there to index: answered now -- it will have no turn, and left waiting it would start pass after pass.
+      if (one) found.push(one); else folderSeen(folderRel, walkSeen);
+    }
+    walks.push({ root: DL_ROOT, label: 'downloads', found, issues: [], sharedIds: 0 });
+  } else {
+    // Each root watched for in the other's walk (v0.52.0, #134): Health says so when one is met inside the other.
+    const marks = new Map([[LIBRARY_ROOT, await rootMark(DL_ROOT).catch(() => null)], [DL_ROOT, await rootMark(LIBRARY_ROOT).catch(() => null)]]);
+    for (const root of [LIBRARY_ROOT, DL_ROOT]) {
+      const label = root === DL_ROOT ? 'downloads' as const : 'library' as const;
+      walks.push({
+        root, label,
+        ...(await findSeriesDirs(root, nodeFs, process.platform, marks.get(root) ?? null).catch((e): WalkResult => ({
+          found: [], sharedIds: 0, issues: [{ folder: '', reason: 'unreadable', detail: `the walk failed: ${errCode(e)}`, params: { failed: errCode(e) } }],
+        }))),
+      });
+    }
   }
   const walkIssues: ScanWalkIssue[] = walks.flatMap((w) => w.issues.map((i) => ({ ...i, root: w.label })));
   // Every folder that exists on disk this pass. A series still sitting at its own path has not moved, so it
   // must never be offered as the answer for a different folder.
   const onDisk = walks.flatMap((w) => w.found.map((f) => f.folderRel));
+  const walked = new Set(onDisk);
   // Loaded once per scan. Longest prefix wins, so a declared subdirectory beats library zero.
   const libs = await libraryRows();
   progress = { ...progress!, phase: 'indexing', total: walks.reduce((n, w) => n + w.found.length, 0) };
@@ -988,10 +1101,96 @@ async function scanOnce(): Promise<ScanResult> {
   // over -- each only while it is the file that was set aside. Reintroduce by indexing every file: "a set-aside copy
   // stays off the list through a scan" in extraCopies.int.test.ts finds it listed again.
   const setAside = await setAsideByRoot();
-  for (const { root, found: foundInRoot } of walks) {
-    const aside = setAside.get(root);
-    for (const found of foundInRoot) {
+  /**
+   * Turns a download asked for, taken out of their walk's order (takeAsked), by the request number their listing
+   * has seen. Taken during the library root's walk too, so each is a downloads folder whichever walk holds it.
+   */
+  const outOfTurn = new Map<FoundSeries, number>();
+  /** The request number a turn's listing has seen: the walk's, unless it was listed again for a download. */
+  const listedAt = (turn: FoundSeries): number => outOfTurn.get(turn) ?? walkSeen;
+  const dl = walks.find((w) => w.label === 'downloads');
+  /**
+   * Between two folders (v0.108.2): the first folder a download is waiting on becomes the turn at `turns[i]`, and
+   * the pass carries on after it -- in either root's walk. The pass is not stopped for it: a server downloading all
+   * day would never finish one, and the folders added by hand would never be indexed.
+   * ⚠️ Its own turn still ahead is taken as it is only when the walk listed it after the request. Otherwise, and
+   * when the pass has been through it already, the folder is listed again here and that turn replaces the walk's:
+   * the walk's listing predates the chapter that just landed, so its turn would index the folder without it and
+   * answer the caller -- "on disk but not in the library" on the job card until the next full pass (#469 review).
+   * Reintroduce by taking the walk's listing for a fresh one (`asks` for `walkSeen` in listedAt): "a folder the walk
+   * listed before the download asked is listed again" in scanResilience.int.test.ts finds chapter 2 missing.
+   */
+  const takeAsked = async (turns: FoundSeries[], i: number): Promise<void> => {
+    for (const [folderRel, ask] of wanted) {
+      const ahead = dl?.found ?? [];
+      const k = ahead.findIndex((f, n) => (ahead !== turns || n >= i) && f.folderRel === folderRel);
+      const listed = k < 0 ? -1 : listedAt(ahead[k]);
+      let turn: FoundSeries | undefined;
+      let seen: number;
+      if (listed >= ask) {
+        [turn] = ahead.splice(k, 1);
+        seen = listed;
+      } else {
+        if (k >= 0) ahead.splice(k, 1);
+        seen = asks;
+        turn = (await walkOneFolder(folderRel)).found[0];
+        if (!turn) {
+          // Nothing there to index any more: answered, as a pass that met it so would answer.
+          if (k >= 0) progress!.total--;
+          folderSeen(folderRel, seen);
+          continue;
+        }
+        if (k < 0) progress!.total++;
+        if (!walked.has(folderRel)) { walked.add(folderRel); onDisk.push(folderRel); }
+      }
+      outOfTurn.set(turn, seen);
+      turns.splice(i, 0, turn);
+      return;
+    }
+  };
+  /** The downloads folder whose turn is under way, and the report's counts when it began: see endTurn. */
+  let dlTurn: { folderRel: string; seen: number; books: number; removed: number; skipped: number; kept: number } | null = null;
+  /**
+   * What each downloads folder's last turn added to the report. A folder a download asked for again is indexed
+   * twice in one pass, and is still one folder: its last turn's counts stand, so Health neither lists a refused
+   * folder twice nor counts its chapters twice.
+   */
+  const lastTurns = new Map<string, { books: number; removed: number; skipped: number; entry?: ScanSkip }>();
+  /** A downloads folder's turn has ended, however it ended: its callers are answered (folderSeen). */
+  const endTurn = (): void => {
+    const t = dlTurn;
+    if (!t) return;
+    dlTurn = null;
+    const before = lastTurns.get(t.folderRel);
+    lastTurns.set(t.folderRel, {
+      books: nBooks - t.books, removed: removed - t.removed, skipped: skippedTotal - t.skipped,
+      entry: skipped.length > t.kept ? skipped[skipped.length - 1] : undefined,
+    });
+    if (before) {
+      nBooks -= before.books;
+      removed -= before.removed;
+      skippedTotal -= before.skipped;
+      const at = before.entry ? skipped.indexOf(before.entry) : -1;
+      if (at >= 0) skipped.splice(at, 1);
+    }
+    folderSeen(t.folderRel, t.seen);
+  };
+  for (const [w, { root: walkRoot, found: foundInRoot }] of walks.entries()) {
+    // The last walk goes on while a download is still waiting: a folder asked for during the pass's last folder is
+    // taken by this pass, not by a pass of its own after the finishing below.
+    const last = w === walks.length - 1;
+    for (let i = 0; i < foundInRoot.length || (last && wanted.size); i++) {
+      endTurn();
+      if (wanted.size) await takeAsked(foundInRoot, i);
+      // Past the walk's end, and nothing asked for is left to index.
+      if (i >= foundInRoot.length) break;
+      const found = foundInRoot[i];
+      const root = outOfTurn.has(found) ? DL_ROOT : walkRoot;
+      const aside = setAside.get(root);
       const { folderRel, folderAbs, source: srcName } = found;
+      if (root === DL_ROOT) {
+        dlTurn = { folderRel, seen: listedAt(found), books: nBooks, removed, skipped: skippedTotal, kept: skipped.length };
+      }
       progress!.done++;
       const files = aside?.size ? await notSetAside(root, folderRel, folderAbs, found.chapters, aside) : found.chapters;
       if (!files.length) continue;
@@ -1044,7 +1243,9 @@ async function scanOnce(): Promise<ScanResult> {
         // in it was ever indexed again. Reintroduce by dropping `!known`: "a folder that has its own series is never
         // rematched onto another" in rematch.int.test.ts finds the folder skipped.
         let rematched: { id: string; oldFolder: string } | null = null;
-        if (env.LIBRARY_REMATCH !== 'off' && !known && !seenFolders.has(folderRel)) {
+        // Not for a one-folder pass: `onDisk` holds only the folder it was asked for, so every other folder
+        // would look gone and a new one could be paired with it (lib/rescan.ts).
+        if (!only.length && env.LIBRARY_REMATCH !== 'off' && !known && !seenFolders.has(folderRel)) {
           rematched = await tryRematch(folderRel, folderAbs, files, root, onDisk, privateScope?.libraryId ?? libraryIdFor(folderRel, libs));
         }
 
@@ -1227,14 +1428,17 @@ async function scanOnce(): Promise<ScanResult> {
         // A local-art failure never loses an indexed chapter or changes provider artwork.
         await refreshLocalSeriesArt(seriesId, root, folderRel, root === DL_ROOT ? 1 : 0)
           .catch(e => console.warn('[scan] local artwork:', String((e as Error)?.message || e).slice(0, 120)));
+        if (root === DL_ROOT) refusals.delete(folderRel);
       } catch (e) {
         skippedTotal++;
         const error = String((e as Error)?.message || e).slice(0, 300);
         if (skipped.length < SKIPS_KEPT) skipped.push({ root: root === DL_ROOT ? 'downloads' : 'library', folder: folderRel, error });
+        if (root === DL_ROOT) refusals.set(folderRel, error);
         console.warn(`[scan] skipped ${root}/${folderRel}: ${error}`);
       }
     }
   }
+  endTurn();
   progress!.phase = 'finishing';
   // Best effort, like everything after the folders: every folder is already committed, and one series row this
   // UPDATE cannot write (a lock, a constraint) must not throw the whole scan away at its last step -- the report
@@ -1258,16 +1462,22 @@ async function scanOnce(): Promise<ScanResult> {
   const ms = Date.now() - t0;
   const loud = walkIssues.filter((i) => !QUIET_WALK.has(i.reason));
   const meeting = walks.find((w) => w.met !== undefined);
-  lastFailure = null;
-  lastScan = {
-    at: new Date().toISOString(), startedAt: new Date(t0).toISOString(), series: seenFolders.size, books: nBooks, ms, skipped, skippedTotal,
-    walk: [...loud, ...walkIssues.filter((i) => QUIET_WALK.has(i.reason))].slice(0, SKIPS_KEPT),
-    walkTotal: walkIssues.length, walkProblems: loud.length,
-    sharedIds: walks.reduce((n, w) => n + w.sharedIds, 0), removed,
-    ...(meeting ? { nested: { root: meeting.label, folder: meeting.met! } } : {}),
-  };
-  if (loud.length) console.warn(`[scan] ${loud.length} folder(s) or file(s) were left out by the walk; Admin → Health → Library scan lists them`);
-  if (skippedTotal) console.warn(`[scan] ${skippedTotal} folder(s) could not be indexed; Admin → Health → Library scan lists them`);
+  // A restricted pass is not the library's report: the last full pass is what the Health page and the Tasks row
+  // describe.
+  if (!only.length) {
+    lastFailure = null;
+    lastScan = {
+      at: new Date().toISOString(), startedAt: new Date(t0).toISOString(), series: seenFolders.size, books: nBooks, ms, skipped, skippedTotal,
+      walk: [...loud, ...walkIssues.filter((i) => QUIET_WALK.has(i.reason))].slice(0, SKIPS_KEPT),
+      walkTotal: walkIssues.length, walkProblems: loud.length,
+      sharedIds: walks.reduce((n, w) => n + w.sharedIds, 0), removed,
+      ...(meeting ? { nested: { root: meeting.label, folder: meeting.met! } } : {}),
+    };
+    if (loud.length) console.warn(`[scan] ${loud.length} folder(s) or file(s) were left out by the walk; Admin → Health → Library scan lists them`);
+    if (skippedTotal) console.warn(`[scan] ${skippedTotal} folder(s) could not be indexed; Admin → Health → Library scan lists them`);
+  }
+  // A folder asked for after the last turn -- during the finishing above -- is still in `wanted`: the follow-up that
+  // persistScan's finally starts takes it.
   return { series: seenFolders.size, books: nBooks, ms, skipped: skippedTotal };
 }
 

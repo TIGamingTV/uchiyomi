@@ -183,6 +183,11 @@ const EN = {
   'short.specialNote': () =>
     "A chapter whose title names a special (a Q&A, a giveaway, an announcement, an author's note, bonus art) is " +
     'left out too: those are meant to be short.',
+  // #495: a series whose chapters are mostly one or two pages (a web comic of single-image strips).
+  'short.usual': ({ n }: { n: number }) => `${n} chapter${s(n, '', 's')} left out from series where short chapters are normal`,
+  'short.usualNote': () =>
+    'So is every chapter of a series whose chapters are mostly one or two pages, such as a web comic posted as single ' +
+    'images: short is normal there.',
 
   // ---- Chapters that would not download
   'failures.live': ({ n, m }: { n: number; m: number }) => `${n} chapter${s(n, '', 's')} across ${m} source${s(m, '', 's')} keep failing`,
@@ -622,6 +627,14 @@ const EN = {
   'pref.choices': ({ label }: { label: string }) => `${label} takes a list of its choices.`,
   'pref.text': ({ label }: { label: string }) => `${label} takes text.`,
   'pref.tooLong': ({ label }: { label: string }) => `${label} is too long.`,
+
+  // ---- A source pack's settings refused (lib/sources/preferences.ts): the same words, about a source.
+  'setting.unknown': () => 'This source has no such setting any more. Reopen its settings.',
+  'setting.onOff': ({ label }: { label: string }) => `${label} takes on or off.`,
+  'setting.noChoice': ({ label, value }: { label: string; value: string }) => `${label} has no choice "${value}".`,
+  'setting.choices': ({ label }: { label: string }) => `${label} takes a list of its choices.`,
+  'setting.text': ({ label }: { label: string }) => `${label} takes text.`,
+  'setting.tooLong': ({ label }: { label: string }) => `${label} is too long.`,
 
   // ---- A follow refused for its language (v0.52.0, #123: routes/admin.ts, the manual follow's backstop). `theirs`
   // and `ours` are language codes: the English names them in English, the web in the reader's language.

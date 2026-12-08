@@ -86,6 +86,15 @@ The ones worth knowing:
   database*), and moving between the two is a dump and a restore, written down in both directions in
   [MIGRATING.md](MIGRATING.md). How to open a `psql` shell on either, and how to restore, is in
   [USAGE §12](USAGE.md#12-backups--restore).
+- **Embedded database memory** — `PG_SHARED_BUFFERS`, `PG_WORK_MEM`, `PG_EFFECTIVE_CACHE_SIZE` (embedded only;
+  ignored when `DATABASE_URL` is set). Unset, they are sized from the host's `MemTotal`, or the container's
+  memory limit when that is lower: a quarter of it for `shared_buffers` (128MB–1GB), half for
+  `effective_cache_size` (512MB–4GB), and an eighth of `/dev/shm` for `work_mem` (4MB–32MB; Docker's default
+  64MB `/dev/shm` gives 8MB, and `shm_size: 256mb` on the server gives 32MB). The values are Postgres units
+  (`256MB`, `1GB`) — a bare number means blocks, not MB. They are passed with `-c`, so they win over the same
+  settings in the data directory's `postgresql.conf` or `ALTER SYSTEM`. The entrypoint logs what it chose at
+  start (`embedded Postgres memory: …`). Postgres's defaults (128MB cache, 4MB sort) made a large
+  library's window sort spill to disk and kept the buffer hit rate near 83% on a 189k-series install.
 - `TRANSLATE_DIR`: where the optional translation engine goes when an admin downloads it (default
   `<CONFIG_DIR>/translate`). See [Translated pages](#translated-pages).
 
@@ -260,6 +269,17 @@ The reader scans `SOURCES_DIR` (`/sources`) at boot and registers every plugin i
 plugin and hit **Admin → Sources → Add sources → Reload sources** (`POST /api/admin/sources/reload`); no rebuild.
 With no sites added, no extensions installed and no pack mounted, Uchiyomi is just a clean reader for the library
 you already own.
+
+Every loaded pack also has a server-owned **Auto Update?** switch in the same place: off means the nightly
+sweep leaves it alone (a manual Check still asks it), and it applies even to a pack that declares no
+preferences. A plugin can declare `preferences` on its adapter (switch, checkbox, list, multiselect or text).
+Once the pack is loaded, they appear under **Admin → Sources → (source) → Settings**, and are stored in the
+database by the server; changing a value needs no reload. A value
+set there wins; an unset one falls back to the plugin's own configuration (environment, `.uchi.env` or an in-file
+constant), so existing deployments keep working. Text values may be marked `secret`, in which case they are
+encrypted under a key derived from `JWT_SECRET` and never returned to the browser. **Reset** clears the stored
+value and returns the field to the plugin's fallback. See
+[docs/sourcepack-settings.md](sourcepack-settings.md) for the descriptor and the fallback order.
 
 **Progressive search.** A cross-source Discover search returns after `SEARCH_FIRST_ANSWER_MS` (default
 `6000`) at the latest, or `SEARCH_GRACE_MS` (`1500`) after its first useful answer, while unfinished sources

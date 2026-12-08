@@ -100,7 +100,46 @@ export const unnumberedOf = (list: unknown): number => {
   return typeof n === 'number' && n > 0 ? n : 0;
 };
 
+/**
+ * Optional adapter metadata on a `listChapters` answer: this listing is the parts of ONE gallery (an artbook's
+ * parts, two rows or more), not numbered chapters. Its numbers carry no meaning beyond their order -- assigned by
+ * the adapter, or the 0 every part was posted as -- and the adapter leaves them as they are. An add into an empty
+ * folder then numbers it by posting order (#294, lib/numbering.ts addNumbering), so the numbers are stored in
+ * series_post_numbers and a part deleted at the source leaves a hole instead of renumbering the rest; from there
+ * the series is numbered so by its stored `numbering`, not by this mark. ⚠️ A series a library already holds is
+ * never renumbered for it, and one row is never marked: a lone row is a prologue as often as a gallery.
+ * Non-enumerable like UNNUMBERED, so spreads and JSON are unaffected.
+ */
+export const GALLERY: unique symbol = Symbol.for('uchiyomi.gallery');
+export const galleryOf = (list: unknown): boolean => (list as { [GALLERY]?: unknown } | null)?.[GALLERY] === true;
+
 export type CreatorField = 'author' | 'artist';
+
+/** The five kinds of source setting, drawn like an extension's (components/ExtensionSettings.tsx). */
+export type PrefType = 'switch' | 'checkbox' | 'list' | 'multiselect' | 'text';
+export type PrefValue = boolean | string | string[];
+
+/**
+ * A setting a source pack declares, so Admin → Sources can offer it and the server can store it.
+ *
+ * A pack has no engine to keep its preference screen. It declares the screen here; the server keeps the values
+ * (lib/sourceSettings.ts) and hands them back through `SourceHost.settings(id)` -- sparse, only what was stored,
+ * so the pack can keep its own fallback chain (`stored ?? env ?? file ?? constant`).
+ */
+export interface SourcePreference {
+  key: string;
+  type: PrefType;
+  title: string;
+  summary?: string;
+  default?: PrefValue;
+  /** A list or multi-select's labels, in the same order as `entryValues`. */
+  entries?: string[];
+  entryValues?: string[];
+  /** Changing it changes the chapter numbers the source gives: the sheet warns and the route queues a remap. */
+  numbering?: boolean;
+  /** Text only: stored sealed (lib/secretbox.ts) and never read back to a browser. */
+  secret?: boolean;
+}
 
 export interface SourceAdapter {
   id: string; // 'mangadex'
@@ -125,6 +164,20 @@ export interface SourceAdapter {
   getSeries(id: string): Promise<SourceSeries | null>;
   listChapters(seriesId: string): Promise<SourceChapter[]>;
   getPageUrls(chapterId: string): Promise<string[]>;
+  /**
+   * optional: a chapter this source serves as ONE finished archive (a CBZ), instead of a list of page images.
+   *
+   * Some sites publish a gallery only as a zip of its pages, and the extension they were read with unzipped it
+   * client-side, so those "pages" existed only inside that process. A pack cannot return them from getPageUrls --
+   * that is a list of image URLs -- so a source with such downloads declares them here and the downloader stores
+   * the archive itself, with the chapter's ComicInfo. `files` are small sidecars (the site's own api.json) to add
+   * when the archive lacks them; each `name` is one plain file name (letters, digits, `.`, `_`, `-`, not a page or a
+   * ComicInfo), or it is skipped. Returning null means "not this chapter", and the page path runs as usual.
+   *
+   * The archive must be a plain zip of files within MAX_ARCHIVE_BYTES and MAX_ARCHIVE_ENTRIES (lib/archiveCaps.ts);
+   * any other fails that chapter's download, never the source (lib/sourceArchive.ts).
+   */
+  archive?(chapterId: string): Promise<{ url: string; files?: readonly { name: string; url: string }[] } | null>;
   /** optional: browse the source's newest / recently-updated series (no search query). `page` is 1-based. */
   latest?(page?: number): Promise<SourceSeries[]>;
   /**
@@ -224,6 +277,8 @@ export interface SourceAdapter {
    * that name a chapter's source still can. Set by registration (suwayomi/register.ts), never by an adapter.
    */
   backup?: boolean;
+  /** Optional settings screen (see SourcePreference): absent means a source with none. */
+  preferences?: readonly SourcePreference[];
 }
 
 /** Host services the core injects into a source plugin's register(host) (so plugins never import core internals). */
@@ -231,6 +286,17 @@ export interface SourceHost {
   cfGet(url: string): Promise<string>;
   cfPost(url: string, postData: string): Promise<string>;
   cfSession(url: string): Promise<{ cookie: string; userAgent: string }>;
+  /**
+   * Fetch through an HTTP CONNECT proxy (undici ProxyAgent), for a source that must leave through a chosen
+   * egress IP. `proxy` is a full proxy URL including credentials when the proxy needs them; the pack never
+   * sees the agent or the core's undici import.
+   */
+  proxyFetch(proxy: string, url: string, init?: Parameters<typeof fetch>[1]): ReturnType<typeof fetch>;
+  /**
+   * The values stored for this source from the WebUI, and nothing else: a key never saved is absent, so the pack's
+   * own environment/file fallback still applies. Called per request; no reload is needed after a settings change.
+   */
+  settings(id: string): Promise<Record<string, PrefValue>>;
 }
 
 /** A creator method may implement only the fields the extension actually declares. */

@@ -164,6 +164,10 @@ CREATE TABLE IF NOT EXISTS series_art (
   cover      text,
   fetched_at timestamptz NOT NULL DEFAULT now()
 );
+-- The art backfill's last look at this series, hit or miss (v0.111.0). A run nobody asked for passes over a series
+-- looked at in the last 30 days; an admin's press of Backfill asks again regardless (artBackfillTargets in
+-- routes/admin.ts). NULL on rows written by an add or autoDetails: those were not a backfill look.
+ALTER TABLE series_art ADD COLUMN IF NOT EXISTS looked_at timestamptz;
 
 -- Owned library (replaces Komga's file catalog). Populated by the CBZ scanner (lib/library.ts).
 CREATE TABLE IF NOT EXISTS lib_series (
@@ -496,6 +500,7 @@ CREATE TABLE IF NOT EXISTS source_health (
   last_ok_at    timestamptz,
   blocked_until timestamptz,
   disabled      boolean NOT NULL DEFAULT false,
+  auto_update   boolean NOT NULL DEFAULT true,
   updated_at    timestamptz NOT NULL DEFAULT now()
 );
 
@@ -515,6 +520,9 @@ ALTER TABLE source_health ADD COLUMN IF NOT EXISTS check_code text;
 -- backoff then stops it being asked at all and a perfectly working source disappears.
 ALTER TABLE source_health ADD COLUMN IF NOT EXISTS slow_streak  int NOT NULL DEFAULT 0;
 ALTER TABLE source_health ADD COLUMN IF NOT EXISTS last_slow_at timestamptz;
+-- The nightly sweep asks this source only while this is true. Server-owned, not a pack setting: it applies to
+-- every pack, including the ones that declare no preferences at all.
+ALTER TABLE source_health ADD COLUMN IF NOT EXISTS auto_update boolean NOT NULL DEFAULT true;
 
 -- One row per chapter the updater or a fill could not save, bumped on every further attempt and deleted by
 -- persistScan the moment the chapter appears. Per CHAPTER, not per attempt: the question it answers is
@@ -771,6 +779,9 @@ ALTER TABLE lib_series ADD COLUMN IF NOT EXISTS library_id text NOT NULL DEFAULT
 -- library is a separate mount. lib_books went through this same widening for the same reason.
 ALTER TABLE lib_series DROP CONSTRAINT IF EXISTS lib_series_folder_key;
 CREATE UNIQUE INDEX IF NOT EXISTS lib_series_library_folder_idx ON lib_series (library_id, folder);
+-- The scan looks a folder up by name alone (a row may sit in another library), which the composite index
+-- above cannot serve: 152k rows, a parallel seq scan per folder, ~34 ms of every folder's turn in the pass.
+CREATE INDEX IF NOT EXISTS lib_series_folder_idx ON lib_series (folder);
 
 CREATE TABLE IF NOT EXISTS user_libraries (
   user_id    uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -993,6 +1004,17 @@ CREATE TABLE IF NOT EXISTS source_page_rules (
   skip_gif boolean NOT NULL,
   updated_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (source_id, series_scope)
+);
+
+-- A source pack's declared settings, saved by the server because a pack has no engine and its files are mounted
+-- read-only (lib/sourceSettings.ts). Absent means "not set here": the pack falls back to its own environment/file
+-- configuration. The value column holds the JSON value, or the sealed text for a setting declared secret.
+CREATE TABLE IF NOT EXISTS source_settings (
+  source_id text NOT NULL,
+  key text NOT NULL,
+  value jsonb NOT NULL,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (source_id, key)
 );
 
 -- Bulk import (backup / MangaDex list / pasted titles) → match review → add. Unlike importJob/artJob/
@@ -2667,6 +2689,16 @@ const DATA_MIGRATIONS: { id: string; run: (c: PoolClient) => Promise<void> }[] =
   {
     id: BACKUP_SEED_MIGRATION,
     run: seedBackupExtensions,
+  },
+  {
+    // Older manual uploads inherited monitoring without an online source. Only reset that default once:
+    // enabling monitoring afterward must survive restarts and restore the normal health checks.
+    id: 'manual-uploads-unmonitored-default',
+    run: async (c) => {
+      await c.query(`UPDATE lib_series s SET auto_update = false
+        WHERE s.source = 'Uploads' AND s.auto_update AND s.source_id IS NULL AND s.source_series_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM series_sources ss WHERE ss.series_id = s.id)`);
+    },
   },
 ];
 
