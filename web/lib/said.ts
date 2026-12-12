@@ -690,6 +690,8 @@ const WORDS: Record<string, (p: P) => string | null> = {
     ? tr('Ready, and it can get past Cloudflare (v{version})', { version: engineVersion(p) })
     : tr('Ready, and it can get past Cloudflare')),
   'engine.ready': (p) => (p.version ? tr('Ready (v{version})', { version: engineVersion(p) }) : tr('Ready to use')),
+  'engine.sleeping': (p) => (p.version ? tr('Asleep to save memory (v{version})', { version: engineVersion(p) }) : tr('Asleep to save memory')),
+  'engine.sleepingNote': () => tr('It starts again by itself when a search, a download or a scheduled check needs an extension.'),
   'engine.otherHelper': () => tr('on, through a helper other than Uchiyomi’s own'),
   'engine.otherHelperAt': (p) => tr('on, through {url} rather than Uchiyomi’s own helper', { url: str(p, 'url') }),
   'engine.localhost': () => tr('The engine’s own Cloudflare helper is not in use: it points at localhost, where no helper runs. Extension sources on Cloudflare-protected sites fail until it is.'),

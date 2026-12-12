@@ -13891,6 +13891,69 @@ paths:
           description: "Forbidden: token scope, account permission or age limit"
         "502":
           description: The extension engine did not answer
+  /api/admin/extensions/memory:
+    get:
+      tags:
+        - admin
+      summary: A low-memory extension engine's memory settings and state (sleep when unused, WebView on demand).
+      operationId: getApiAdminExtensionsMemory
+      description: "Requires an admin account and a token carrying the admin scope. Scopes only ever restrict.
+        Answers `{present: false}` for the standard engine image; otherwise `{present: true, state, mode, settings,
+        defaults, overridden, serverBytes, containerBytes, sleepsAt, lastActivity}`, read from the engine's supervisor
+        without waking the engine."
+      security:
+        - bearer: []
+      responses:
+        "200":
+          description: OK
+        "400":
+          description: "`not_configured`: no extension engine"
+        "401":
+          description: Not authenticated
+        "403":
+          description: "Forbidden: token scope, account permission or age limit"
+    post:
+      tags:
+        - admin
+      summary: Change a low-memory extension engine's memory settings, or go back to its container's.
+      operationId: postApiAdminExtensionsMemory
+      description: "Requires an admin account and a token carrying the admin scope. Scopes only ever restrict.
+        Body: any of `{sleep, idleMinutes (1-1440), webview (off | on-demand | always)}`, or `{reset: true}`. Saved
+        by the engine's supervisor, in the engine's volume. Answers as the GET. Audited as `extension.memory`."
+      security:
+        - bearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                sleep:
+                  type: boolean
+                idleMinutes:
+                  type: integer
+                  minimum: 1
+                  maximum: 1440
+                webview:
+                  type: string
+                  enum: ["off", "on-demand", "always"]
+                reset:
+                  type: boolean
+      responses:
+        "200":
+          description: OK
+        "400":
+          description: "`not_configured` (no extension engine) or `bad_request`"
+        "401":
+          description: Not authenticated
+        "403":
+          description: "Forbidden: token scope, account permission or age limit"
+        "409":
+          description: "`no_supervisor`: the engine is the standard image, which has no memory settings"
+        "502":
+          description: "`engine_login` (the supervisor refused the engine's login) or `unreachable`"
   /api/admin/extensions/catalog/{pkgName}:
     post:
       tags:

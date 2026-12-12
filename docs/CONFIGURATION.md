@@ -484,7 +484,8 @@ rarely needed:
   down for nothing. The first 429 from the engine drops the chapter back to one page at a time for the rest
   of the download.
 - `SUWAYOMI_MEM_LIMIT` (default `2048m`; `1536m` before [#275](https://github.com/AngeloSha/uchiyomi/issues/275)) and
-  `SUWAYOMI_JAVA_OPTS` (default `-Xmx768m -XX:+UseSerialGC`): the extension engine's memory ceiling and its Java
+  `SUWAYOMI_JAVA_OPTS` (default `-Xmx768m -XX:+UseG1GC -XX:ParallelGCThreads=2 -XX:ConcGCThreads=1`, the serial
+  collector before this release; [Memory](extensions.md#memory)): the extension engine's memory ceiling and its Java
   options. These are read by Docker Compose for the engine's own container, not by Uchiyomi. Without them a JVM sizes
   its heap from the host — a quarter of its memory — so they are set in every shipped compose file. The ceiling holds
   more than the heap: Java's own native memory and the Chromium and Xvfb the engine's image runs came to 770 MB beside
@@ -493,6 +494,10 @@ rarely needed:
   without swap the ceiling is a hard wall: the kernel kills the engine there and Docker starts it again
   ([If the engine keeps restarting](extensions.md#if-the-engine-keeps-restarting)). The same container sets
   `MALLOC_ARENA_MAX=2`, which the C library reads.
+- `SUWAYOMI_IMAGE` (default the pinned engine image), and for a low-memory engine image only `SUWAYOMI_WEBVIEW`
+  (`on-demand`), `SUWAYOMI_SLEEP` (`false`) and `SUWAYOMI_IDLE_MINUTES` (`15`): read by Docker Compose for the engine's
+  container too. A low-memory image starts the engine without Chromium until a site needs a WebView, and can stop it
+  while nothing uses it ([Memory](extensions.md#memory)); Admin → Sources changes the last three while it runs.
 - `DOWNLOAD_RESUME_WAIT_MS` (default `5000,10000,20000`): waits before the three attempts to resume a
   chapter after a 429. A source's longer `Retry-After` is always the floor. Every chapter on the source waits the same
   wait, not only the refused one. A 429 also raises that source's in-memory pace level (0–4): slowed levels download

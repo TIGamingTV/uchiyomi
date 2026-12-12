@@ -57,6 +57,33 @@ export interface EngineReport {
     connectable: boolean;
     url?: string;
   };
+  /** A low-memory engine asleep: answered by its supervisor, the engine itself not asked (so no `solver`). */
+  sleeping?: boolean;
+  memory?: EngineMemory;
+}
+
+export interface MemorySettings {
+  sleep: boolean;
+  idleMinutes: number;
+  webview: 'off' | 'on-demand' | 'always';
+}
+
+/**
+ * A low-memory engine's supervisor (SUWAYOMI_IMAGE, docs/extensions.md#memory), as GET /api/admin/extensions/memory and
+ * the status route's `memory` give it. Absent on the standard image.
+ */
+export interface EngineMemory {
+  state: 'asleep' | 'starting' | 'running' | 'draining' | 'stopping' | 'failed';
+  mode: 'slim' | 'webview';
+  settings: MemorySettings;
+  defaults: MemorySettings;
+  /** Settings saved from Admin replace the container's own. */
+  overridden: boolean;
+  /** What the engine holds now (its JVM, and Chromium while it runs one); 0 while asleep. */
+  serverBytes: number;
+  containerBytes: number;
+  sleepsAt: string | null;
+  lastActivity: string | null;
 }
 
 export type Headline = 'switched_off' | 'unset' | 'unreachable' | 'ready';
