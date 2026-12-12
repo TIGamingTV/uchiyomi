@@ -1,0 +1,120 @@
+name: Dev Engine Build
+
+# The extension engine for this fork's test installs: Uchiyomi's patched engine (engine/, the dex2jar fix of #501) on
+# top of the LOW-MEMORY Suwayomi image from TIGamingTV/Suwayomi-Server-docker (a supervisor in front of the engine:
+# no Chromium until a site needs a WebView, optional sleep while unused; docs/extensions.md#memory).
+#
+#   SUWAYOMI_IMAGE=ghcr.io/tigamingtv/uchiyomi:engine-lowmem              # the latest build
+#   SUWAYOMI_IMAGE=ghcr.io/tigamingtv/uchiyomi:engine-<pin>-lowmem        # e.g. engine-v2.4.2366-lowmem
+#
+# The base is pulled from ghcr.io/tigamingtv/suwayomi-server:<pin>-lowmem when this workflow may read it, and built
+# from the fork's main branch otherwise -- so it does not depend on that package being public. amd64 only.
+#
+# ⚠️ THIS FILE LIVES ONLY ON `develop`, like dev-build.yml: it has no reason to exist upstream.
+
+on:
+  push:
+    branches: [develop]
+    paths:
+      - 'engine/**'
+      - desktop/src/engine-pin.json
+      - .github/workflows/dev-engine.yml
+  # After a change in the Suwayomi-Server-docker fork: `gh workflow run dev-engine.yml --ref develop`.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: dev-engine-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build & push the low-memory engine (amd64)
+    if: github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Engine pin
+        id: meta
+        run: |
+          pin=$(jq -r .version desktop/src/engine-pin.json)
+          echo "pin=$pin" >> "$GITHUB_OUTPUT"
+          echo "sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Low-memory base image
+        id: base
+        env:
+          PIN: ${{ steps.meta.outputs.pin }}
+          OWNER: ${{ steps.meta.outputs.owner }}
+        run: |
+          image="ghcr.io/$OWNER/suwayomi-server:$PIN-lowmem"
+          if docker pull "$image"; then
+            echo "image=$image" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::notice::$image could not be pulled; building it from $OWNER/Suwayomi-Server-docker"
+          git clone --depth 50 "https://github.com/$OWNER/Suwayomi-Server-docker.git" "$RUNNER_TEMP/sws"
+          curl -sf "https://api.github.com/repos/Suwayomi/Suwayomi-Server/releases/tags/$PIN" > "$RUNNER_TEMP/release.json"
+          url=$(jq -r '.assets[] | select(.content_type == "application/java-archive") | .browser_download_url' "$RUNNER_TEMP/release.json")
+          tmp="$(mktemp -d)"; curl -sfL "$url" -o "$tmp/server.jar"
+          (cd "$tmp"; unzip -q server.jar META-INF/MANIFEST.MF)
+          jbr=$(grep X-JBR-Release "$tmp/META-INF/MANIFEST.MF" | sed 's/X-JBR-Release:\| //g' | tr -d '\r')
+          [ -n "$jbr" ] || jbr="jbr-release-21.0.10b1163.108"
+          DOCKER_BUILDKIT=1 docker build "$RUNNER_TEMP/sws" -t suwayomi-lowmem:base \
+            --build-arg TACHIDESK_RELEASE_TAG="$PIN" \
+            --build-arg TACHIDESK_RELEASE_DOWNLOAD_URL="$url" \
+            --build-arg TACHIDESK_FILENAME="$(basename "$url")" \
+            --build-arg TACHIDESK_KCEF= \
+            --build-arg TACHIDESK_KCEF_RELEASE_URL="https://api.github.com/repos/JetBrains/JetBrainsRuntime/releases/tags/$jbr" \
+            --build-arg TACHIDESK_ABORT_HANDLER_DOWNLOAD_URL=https://raw.githubusercontent.com/Suwayomi/Suwayomi-Server/refs/heads/master/scripts/resources/catch_abort.c \
+            --build-arg SUPERVISOR_VERSION="$(git -C "$RUNNER_TEMP/sws" rev-parse --short HEAD)"
+          echo "image=suwayomi-lowmem:base" >> "$GITHUB_OUTPUT"
+
+      - name: Patched engine on top
+        env:
+          BASE: ${{ steps.base.outputs.image }}
+          TAG: ghcr.io/${{ steps.meta.outputs.owner }}/uchiyomi:engine-${{ steps.meta.outputs.pin }}-lowmem
+        run: |
+          # engine/Dockerfile's guard checks the base's dex2jar classes, so a base with another engine inside stops here.
+          DOCKER_BUILDKIT=1 docker build engine -t "$TAG" --build-arg SUWAYOMI_IMAGE="$BASE" \
+            --label org.opencontainers.image.title="Uchiyomi extension engine (low memory, dev build)" \
+            --label org.opencontainers.image.source="${{ github.server_url }}/${{ github.repository }}" \
+            --label org.opencontainers.image.revision="${{ github.sha }}"
+
+      - name: Smoke test
+        env:
+          TAG: ghcr.io/${{ steps.meta.outputs.owner }}/uchiyomi:engine-${{ steps.meta.outputs.pin }}-lowmem
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/data" && chmod 777 "$RUNNER_TEMP/data"
+          docker run -d --name e -p 127.0.0.1:4601:4567 -e ENGINE_SLEEP=true -v "$RUNNER_TEMP/data:/home/suwayomi/.local/share/Tachidesk" "$TAG"
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:4601/__supervisor/health >/dev/null && break; sleep 2; done
+          curl -s http://127.0.0.1:4601/__supervisor/state | jq -e '.state == "asleep"'
+          curl -sf -m 240 http://127.0.0.1:4601/api/v1/settings/about/ | grep -q Suwayomi-Server
+          curl -s http://127.0.0.1:4601/__supervisor/state | tee /dev/stderr | jq -e '.state == "running" and .mode == "slim"'
+          docker stop e >/dev/null && docker logs e | grep -E 'supervisor|Starting Suwayomi'
+
+      - name: Push
+        env:
+          TAG: ghcr.io/${{ steps.meta.outputs.owner }}/uchiyomi:engine-${{ steps.meta.outputs.pin }}-lowmem
+          IMG: ghcr.io/${{ steps.meta.outputs.owner }}/uchiyomi
+        run: |
+          docker tag "$TAG" "$IMG:engine-lowmem"
+          docker tag "$TAG" "$IMG:engine-lowmem-sha-${{ steps.meta.outputs.sha }}"
+          docker push "$TAG"
+          docker push "$IMG:engine-lowmem"
+          docker push "$IMG:engine-lowmem-sha-${{ steps.meta.outputs.sha }}"
+          echo "::notice::SUWAYOMI_IMAGE=$IMG:engine-lowmem"
