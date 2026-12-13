@@ -13,6 +13,8 @@
 // template), and fails naming each one it no longer reads.
 //
 // JAVA_TOOL_OPTIONS is read by the JVM, MALLOC_ARENA_MAX by the C library and TZ by the system, never by the script.
+// ENGINE_SLEEP, ENGINE_IDLE_MINUTES and ENGINE_WEBVIEW are read by a low-memory image's supervisor (SUWAYOMI_IMAGE,
+// docs/extensions.md#memory); the standard image has none and ignores them.
 // Exit 1 when one is missing, 2 for bad arguments. Reads YAML with bff's own `yaml` package (npm ci in bff first).
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -22,7 +24,7 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)), '..', '..');
 /** Read by something other than the startup script. */
-export const NOT_THE_SCRIPTS = new Set(['JAVA_TOOL_OPTIONS', 'MALLOC_ARENA_MAX', 'TZ']);
+export const NOT_THE_SCRIPTS = new Set(['JAVA_TOOL_OPTIONS', 'MALLOC_ARENA_MAX', 'TZ', 'ENGINE_SLEEP', 'ENGINE_IDLE_MINUTES', 'ENGINE_WEBVIEW']);
 const ENGINE_IMAGE = /ghcr\.io\/(?:suwayomi\/suwayomi-server:|angelosha\/uchiyomi:engine-)/;
 
 /** The engine service of a compose file (the one running the engine image), or null. */

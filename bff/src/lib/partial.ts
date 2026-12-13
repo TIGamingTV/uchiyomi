@@ -22,6 +22,7 @@ import sharp from 'sharp';
 import { q, one } from './db';
 import { getSource, SourceChapter } from './sources';
 import { classify, noteStage, reportFail, blockedNow, isDisabled } from './sourceHealth';
+import { isEngineAsleep } from './sources/suwayomi/supervisor';
 import { writeAtomic } from './fsAtomic';
 import {
   assertDownloadPreflight, downloadChapter, DownloadPreflightError, fetchPages, underGate,
@@ -285,7 +286,8 @@ export async function completePartial(
       }
       const st = classify(e);
       if (st) await reportFail(src.id, st, (e as Error)?.message || 'getPageUrls failed');
-      void noteStage(src.id, 'pages', 'fail', { error: (e as Error)?.message || 'getPageUrls failed' }); // #115
+      // #115; never for a low-memory engine asleep (sources/suwayomi/supervisor.ts), which says nothing about the site.
+      if (!isEngineAsleep(e)) void noteStage(src.id, 'pages', 'fail', { error: (e as Error)?.message || 'getPageUrls failed' });
     }
     if (urls && urls.length === manifest.expected) {
       // `retry: false`: the source sees exactly one request per hole, tonight and again tomorrow.

@@ -47,6 +47,7 @@ import { loadMangadexLangs } from './lib/sources/mangadexLangs';
 import { runChapterCleanup, unpruneRestored } from './lib/chapterCleanup';
 import { runExtensionMonitor } from './lib/extensionMonitor';
 import { startEngineCacheKeeper } from './lib/sources/suwayomi/cache';
+import { engineSleeping, peeking, readSupervisor, ridingAlong, startSupervisorWatch } from './lib/sources/suwayomi/supervisor';
 import { startSweeper } from './lib/imageCache';
 import { pruneAudit } from './lib/audit';
 import { pruneRing } from './lib/deviceRing';
@@ -157,6 +158,9 @@ async function main() {
   const bi = loadBuiltins(); // always-on built-ins bundled in the core (MangaDex, one adapter per language)
   const ls = loadSources(); // bespoke source plugins from SOURCES_DIR (the optional pack)
   const cs = loadCustomSites(); // user-added engine sites from /config/sites.json (built via the in-core engines)
+  // A low-memory engine's supervisor (lib/sources/suwayomi/supervisor.ts), asked first: registration then wakes a
+  // sleeping engine before its query's own timeout starts. One short look that never wakes it; none on other engines.
+  if (suwayomiConfigured()) await readSupervisor().catch(() => null);
   // Extension sources from an optional Suwayomi server. Fails soft: unset or unreachable just means none.
   const sw = await loadSuwayomiSources();
   const swNote = sw.configured ? `, ${sw.registered} extension${sw.reachable ? '' : ' (engine still starting)'}` : '';
@@ -411,8 +415,12 @@ async function main() {
       let next = FINISH_MINUTES * 60_000;
       try {
         if (await finishDownloadsOn()) {
-          if ((await behindCount()) > 0 && !runtime.updating && !runtime.repairing) {
-            const run = runSweep({ maxNew: FINISH_PER_SERIES, sweepMax: FINISH_SWEEP_MAX, finishing: true }, app.log);
+          // Not while a low-memory engine sleeps (lib/sources/suwayomi/supervisor.ts): finishing rides along with an
+          // engine that is up for something else -- a search, the scheduled sweep -- and never wakes it on its own, or a
+          // series that stays behind would keep it awake for good. Its sources must not read as cooling either, which
+          // would put every such series forward for the scout.
+          if ((await behindCount()) > 0 && !runtime.updating && !runtime.repairing && !engineSleeping()) {
+            const run = ridingAlong(() => runSweep({ maxNew: FINISH_PER_SERIES, sweepMax: FINISH_SWEEP_MAX, finishing: true }, app.log));
             if (run) await run;
           }
           // A site's cooldown ending before the next quarter-hour brings the next pass forward to it (half a minute
@@ -434,7 +442,8 @@ async function main() {
     // search budget and the series' own backoff decide whether a look searches anything at all.
     const scoutLoop = async () => {
       try {
-        await scoutTick();
+        // Rides along: extension sources are skipped while a low-memory engine sleeps (lib/sourceScout.ts).
+        await ridingAlong(() => scoutTick());
       } catch (e) {
         app.log.error(e as any);
       }
@@ -447,8 +456,10 @@ async function main() {
     // series no installed source has, one extension from the repository may be tried (at most one an hour, six a day).
     const backupLoop = async () => {
       try {
-        await backupUpkeep();
-        await storeLook();
+        await ridingAlong(async () => {
+          await backupUpkeep();
+          await storeLook();
+        });
       } catch (e) {
         app.log.error(e as any);
       }
@@ -518,7 +529,8 @@ async function main() {
     const SIX_HOURS = 6 * 60 * 60 * 1000;
     const tick = async () => {
       try {
-        const s = await refreshHealthSummary();
+        // Health only looks: a sleeping engine reads as asleep, and the look does not keep an awake one up.
+        const s = await peeking(() => refreshHealthSummary());
         if (s.count) app.log.info(`health: ${s.count} check(s) found something -- ${s.headline}`);
       } catch (e) {
         app.log.warn(`health summary: ${(e as Error)?.message || e}`);
@@ -805,6 +817,8 @@ async function main() {
     // system disk (17 GB, 2026-09-27). Emptied after each extension download job and every half hour while
     // nothing is downloading through it, never mid-chapter (lib/sources/suwayomi/cache.ts).
     startEngineCacheKeeper(app.log);
+    // A low-memory engine's state, kept fresh for the jobs above that ride along (supervisor.ts).
+    startSupervisorWatch();
   }
 
   // Nightly backup, aligned to a wall-clock hour and re-read from settings each time the timer is armed.

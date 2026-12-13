@@ -33,6 +33,7 @@ import { adoptExtensionSources, setSourcesEnabled } from './sources/suwayomi/lan
 import { wouldFit } from './sources/suwayomi/register';
 import { withInstallLock, BUSY, installLockHolder } from './sources/suwayomi/installLock';
 import { engineState } from './sources/suwayomi/engineState';
+import { engineSleeping } from './sources/suwayomi/supervisor';
 import { pruneOrphanedHealth } from './sourceHealth';
 import { refileFailures } from './chapterFailures';
 import { markInstalled } from './extensionMonitor';
@@ -444,7 +445,8 @@ let upkeeping = false;
  */
 export async function backupUpkeep(): Promise<{ parked: string[]; refused: string[]; settled: string[] } | null> {
   if (upkeeping || runtime.stopping || runtime.updating || runtime.repairing || runtime.autofixing || findRunning()) return null;
-  if (engineState() !== 'up' || installLockHolder() !== null) return null;
+  // Not while a low-memory engine sleeps (supervisor.ts): the next upkeep while it is up does the same work.
+  if (engineState() !== 'up' || engineSleeping() || installLockHolder() !== null) return null;
   const rows = [...(await backupRows()).values()].filter((r) => r.state === 'trial' || r.state === 'active');
   if (!rows.length) return { parked: [], refused: [], settled: [] };
   upkeeping = true;

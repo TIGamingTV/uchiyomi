@@ -16,6 +16,7 @@
 // and how many extensions have an update waiting.
 // The extension engine's own state stays GET /api/admin/extensions/status's: it asks the engine, and this asks nothing.
 import { q } from './db';
+import { peeking } from './sources/suwayomi/supervisor';
 import { env } from '../env';
 import { getSource, listSources, isPackSource, isSwAdapterId, SW_PREFIX, suwayomiConfigured, withTimeout } from './sources';
 import { leftOutByLimit } from './sources/suwayomi/register';
@@ -105,7 +106,9 @@ async function updatesWaiting(): Promise<number> {
   if (updatesSeen && updatesSeen.gen === gen && Date.now() - updatesSeen.at < UPDATES_KEEP_MS) return updatesSeen.n;
   let n: number;
   try {
-    n = (await withTimeout(listExtensions(), UPDATES_MS)).filter((e) => e.installed && e.hasUpdate).length;
+    // Only a look (sources/suwayomi/supervisor.ts): this page polls, and must neither wake a sleeping low-memory engine
+    // nor keep an awake one up. Asleep, the last extension check's count below stands in.
+    n = (await withTimeout(peeking(() => listExtensions()), UPDATES_MS)).filter((e) => e.installed && e.hasUpdate).length;
   } catch {
     const r = await q<{ last: { updatesAvailable?: string[]; updated?: Array<{ name: string }> } | null }>(
       'SELECT extension_last_result AS last FROM server_settings WHERE id = 1').catch(() => []);

@@ -10,6 +10,7 @@ import { env } from '../../../env';
 import { isRefusalMessage } from './enginePin';
 import { OPS, opOf } from './operations';
 import { EngineAuth, EngineAuthError } from './auth';
+import { afterEngineResponse, beforeEngineRequest, EngineAsleepError } from './supervisor';
 
 export interface GqlError extends Error {
   status?: number;
@@ -69,9 +70,28 @@ function engineAuth(): EngineAuth {
 /** Fresh engine credentials, shared by HTTP and WebView. Never forwarded to a source's website. */
 export const suwayomiImageHeaders = (signal?: AbortSignal | null): Promise<Record<string, string>> => engineAuth().headers(signal);
 
-/** Authenticated first hop on the engine only. Redirects remain visible to each caller's existing guard. */
-export const suwayomiFetch = (url: string | URL, init: RequestInit = {}, retryAuth?: boolean): Promise<Response> =>
-  engineAuth().fetch(url, init, retryAuth);
+/**
+ * Authenticated first hop on the engine only. Redirects remain visible to each caller's existing guard.
+ *
+ * Every engine request passes here, and so does what a low-memory engine's supervisor needs (supervisor.ts): a
+ * sleeping engine is woken first when this request may wake it, and a request that may not (background work riding
+ * along) fails with EngineAsleepError instead of starting it. Against the standard image nothing changes.
+ */
+export async function suwayomiFetch(url: string | URL, init: RequestInit = {}, retryAuth?: boolean): Promise<Response> {
+  let path = '';
+  try { path = new URL(String(url)).pathname; } catch { /* engineAuth().fetch refuses it below */ }
+  const extra = await beforeEngineRequest(`${(init.method ?? 'GET').toUpperCase()} ${path}`);
+  const headers = new Headers(init.headers);
+  for (const [k, v] of Object.entries(extra)) headers.set(k, v);
+  const r = await engineAuth().fetch(url, { ...init, headers }, retryAuth);
+  try {
+    afterEngineResponse(r);
+  } catch (e) {
+    await r.body?.cancel().catch(() => {});
+    throw e;
+  }
+  return r;
+}
 
 /** The WebView rejects a revoked session only after its socket upgrades. Probe the side-effect-free
  * RequireUser-protected about endpoint first, so a restarted engine's lost session renews over HTTP401.
@@ -150,7 +170,7 @@ export const engineAnswered = (): boolean => answered;
  * `cause` is kept, so a caller that reads `e.cause.code` (the fake engine's own test does) still can.
  */
 function transportError(e: any, timeoutMs: number): Error {
-  if (e instanceof EngineAuthError) return e;
+  if (e instanceof EngineAuthError || e instanceof EngineAsleepError) return e;
   if (e?.name === 'TimeoutError' || e?.name === 'AbortError') {
     return new Error(`suwayomi timeout after ${timeoutMs}ms`, { cause: e });
   }
@@ -211,6 +231,9 @@ function refused(j: { data?: unknown; errors?: Array<{ message?: string }> }): b
  * old chapter list as a fresh one, and nothing would ever record the failure.
  */
 export async function gql<T = unknown>(query: string, variables: Record<string, unknown> = {}, timeoutMs = 30000): Promise<T> {
+  // A sleeping engine is woken (or refused, see suwayomiFetch) BEFORE the timeout starts: the JVM's start is not this
+  // query's to pay for, and a query that timed out on it would put its source in a cooldown it did nothing to earn.
+  if (suwayomiConfigured()) await beforeEngineRequest(opOf(query)?.name ?? 'graphql');
   return runGql<T>(query, variables, timeoutMs, AbortSignal.timeout(timeoutMs));
 }
 
@@ -290,6 +313,8 @@ export interface ServerInfo {
 
 /** The version the engine last said it is, to notice it becoming another one. */
 let knownVersion: string | null = null;
+/** The version the engine last said it is, or null: what a page shows while the engine sleeps. */
+export const lastEngineVersion = (): string | null => knownVersion;
 
 export async function aboutServer(run: Gql = gql): Promise<ServerInfo> {
   const d = await run<{ aboutServer: ServerInfo }>(OPS.aboutServer.doc, {}, 8000);

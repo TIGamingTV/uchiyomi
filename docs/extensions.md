@@ -328,7 +328,8 @@ Uchiyomi configures itself to talk to it, and you never open it. Uchiyomi keeps 
 downloads, updates, users and UI; the engine only answers "search this", "list these chapters", "give me this
 chapter's pages".
 
-The cost is honest: it is a JVM, and it uses 1 to 1.5 GB of memory once it has run a while. Less than half of that
+The cost is honest: it is a JVM, and it uses 1 to 1.5 GB of memory once it has run a while ([Memory](#memory) is how to
+bring that down). Less than half of that
 is Java's heap. On a server with 45 extensions the engine held 1.4 GB after two days, 630 MB of it heap; the rest
 was Java's own native memory, and the Chromium (the engine's WebView) and Xvfb that its image runs beside it.
 
@@ -365,6 +366,54 @@ changes the image, never your compose file or template:
 
 Leave `-Xmx768m` as it is unless the engine's log says `java.lang.OutOfMemoryError: Java heap space`. That one is the
 heap: raise `-Xmx` and the ceiling by the same amount.
+
+## Memory
+
+Two things lower what the engine holds, and a third can take it to nearly nothing.
+
+**The collector (every install, since this release).** The compose files start the engine's JVM with the G1 collector
+with its threads capped (`-Xmx768m -XX:+UseG1GC -XX:ParallelGCThreads=2 -XX:ConcGCThreads=1`), in place of the serial
+collector. G1 hands heap it no longer needs back to the system, using the image's own periodic-GC and heap-free settings.
+The serial collector keeps whatever a busy hour grew the heap to. Measured with the 9 extensions below, after browsing,
+searching and reading through each of them: about 400 MB against 516 MB. `SUWAYOMI_JAVA_OPTS` still overrides it.
+
+**A low-memory engine image (optional).** The engine's image always starts Chromium (the WebView) and the Xvfb display it
+draws on, and it does so whether or not anything uses them. Uchiyomi's own **Open site** uses them, and so do a few
+extensions: MangaFire's captcha solver, for one. A low-memory image adds a small supervisor in front of the engine. That
+image is [Suwayomi-Server-docker with a supervisor](https://github.com/TIGamingTV/Suwayomi-Server-docker), and the
+dex2jar fix in `engine/` goes on top of it. The supervisor:
+
+- starts the engine **without Chromium**. When Open site or an extension needs a WebView, it restarts the engine with
+  Chromium, which takes a few seconds, and goes back to running without it once the WebView has gone unused for ten
+  minutes (`SUWAYOMI_WEBVIEW=on-demand`, the default; `always` keeps Chromium running, `off` never starts it). An
+  extension that has needed it once keeps it running for as long as its source is in use;
+- can make the engine **sleep while nothing uses it** (`SUWAYOMI_SLEEP=true`): the engine stops after
+  `SUWAYOMI_IDLE_MINUTES` (15) without a request, so only the supervisor is left (about 10 MB). The next search,
+  Discover, add or scheduled check starts it again and waits for it: 2.7 s on the test machine, longer on a slow NAS.
+  Each time the engine stops, its page cache is emptied.
+
+Point the engine at the image with `SUWAYOMI_IMAGE` in `.env`, keeping the pinned version, then run
+`docker compose up -d uchiyomi-suwayomi`. The data is the same, so you can switch back the same way. **Admin → Sources**
+then shows the engine's memory under its strip: how much it uses now, *Sleep when unused*, how long before it sleeps, and
+when the WebView runs. A change made there is saved by the engine and replaces the `.env` values until *Use the
+container's settings*. On the standard image these settings are ignored and the row is not shown.
+
+| Setup (9 extensions, after browsing and reading through each) | Engine memory |
+| --- | --- |
+| Standard image, serial collector (before this release) | 516 MB, plus Chromium and Xvfb |
+| Standard image, G1 (the compose files now) | about 400 MB, plus Chromium and Xvfb |
+| Low-memory image, without Chromium | 325 MB |
+| Low-memory image, asleep | about 10 MB |
+
+What sleep changes in practice:
+
+- **Nothing wakes it that only rides along.** Finishing downloads, the scout, the backup extensions' upkeep, Health, the
+  page-cache keeper and the admin pages' refreshes go ahead while the engine is up, and leave it alone while it sleeps.
+  A source is never put in a cooldown, or diagnosed, because the engine was asleep.
+- **What does wake it:** everything you do (search, Discover, an add, a series' page, the Sources tab), the scheduled
+  chapter check (*Check interval*), the extension update check, the daily source check and the nightly repair.
+- So a download that failed and waits for another try is tried again the next time the engine is up for one of those:
+  at the latest at the next scheduled check.
 
 ## How it behaves
 
@@ -594,6 +643,11 @@ it starts, which only the app knows.
 | `SUWAYOMI_PAGE_CONCURRENCY` | `4` | Pages of one chapter fetched from the engine at once (1-8). The engine rate-limits the site itself, so extension downloads skip the one-at-a-time pacing that scraped sites need; a 429 from the engine drops back to one for the rest of the chapter. |
 | `SOURCE_LATEST_TIMEOUT_MS` | `8000` | How long one source gets to answer "what's new" on Discover before it is given up on and marked unhealthy. A source that keeps overrunning it is diagnosed *answers, but more slowly than it is given* — since v0.37.0 by the admin *Test* button and the daily source check too, not only Discover's health view — and the fix sentence names this budget. |
 | `SOURCE_LATEST_SOLVER_TIMEOUT_MS` | `45000` | Since v0.59.0, the same budget for a site this server opens through the Cloudflare solver (a site added by address, a built-in engine). An extension source is fetched by the engine, with the engine's own solver, so it keeps `SOURCE_LATEST_TIMEOUT_MS`. |
+
+The engine's own container reads a few more from the same `.env`, like `SUWAYOMI_MEM_LIMIT` and `SUWAYOMI_JAVA_OPTS`
+([CONFIGURATION.md](CONFIGURATION.md)): `SUWAYOMI_IMAGE` (another build of the engine at the same version, on the same
+data), and for a low-memory image only `SUWAYOMI_WEBVIEW` (`on-demand`, `always` or `off`), `SUWAYOMI_SLEEP` (`false`)
+and `SUWAYOMI_IDLE_MINUTES` (`15`). See [Memory](#memory); Admin → Sources changes the last three while it runs.
 
 The update check's own settings live in **Admin → Settings → Maintenance**, not here: *Update extensions
 automatically* (on by default) and *Extension check interval (hours)* (6). The switch saves as it flips; the interval saves when you leave the field or press Enter, and the row says *Saved*.

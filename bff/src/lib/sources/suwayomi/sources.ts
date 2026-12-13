@@ -11,6 +11,7 @@ import { postingSequence } from '../../postingOrder';
 import { taggedContentRating } from '../../ageRating';
 import { gql as defaultGql, suwayomiUrl, suwayomiImageHeaders, onEngineOrigin, EngineRefusedError, type Gql, type GqlError } from './client';
 import { EngineAuthError } from './auth';
+import { ensureEngineWebView, isEngineAsleep, keepEngineWebView, supervisorState, supervisorPresent } from './supervisor';
 import { OPS } from './operations';
 import { needsBrowserCheck, passSiteCheck, siteWasOpened } from './siteSessions';
 import { env } from '../../../env';
@@ -236,6 +237,19 @@ function galleryChapters(rows: RemoteChapter[]): SourceChapter[] {
  * applying the one-at-a-time quarter-second gap that scraped sites need. The downloader never asks whether
  * an id starts with `sw:`; it reads these two fields.
  */
+/**
+ * The engine sources whose extension needed a WebView of its own (needsWebViewEngine), by engine source id: their
+ * requests keep a low-memory engine's WebView up while they are used (supervisor.ts keepEngineWebView). Until a restart.
+ */
+const usesEngineWebView = new Set<string>();
+/** For tests. */
+export const forgetEngineWebViewSources = (): void => usesEngineWebView.clear();
+
+/** A low-memory engine running without Chromium refused an extension's own WebView (supervisor.ts). */
+export function needsWebViewEngine(e: unknown, present = supervisorPresent(), state = supervisorState()): boolean {
+  return present && state === 'running' && /\bCEF is disabled\b|CefException/i.test((e as Error)?.message ?? '');
+}
+
 export function makeSuwayomiAdapter(remote: RemoteSource, gqlRun: Gql = defaultGql): SourceAdapter {
   const adapterId = swAdapterId(remote.id);
   // v0.91.0 (#314): an extension that answers "Open in WebView…" -- its own background browser could not pass the site's
@@ -244,12 +258,23 @@ export function makeSuwayomiAdapter(remote: RemoteSource, gqlRun: Gql = defaultG
   // (siteSessions.ts passSiteCheck), and the call is tried once more. Reintroduce by calling gqlRun straight: "an Open in
   // WebView answer gets one quiet visit and one more try" in siteSessions.test.ts fails.
   const run: Gql = async <T,>(doc: string, vars?: Record<string, unknown>, timeoutMs?: number): Promise<T> => {
+    // Its extension needed the engine's WebView before: keep it up while the source is used, rather than have it go back
+    // to slim mid-use and fail the next request on "CEF is disabled" (supervisor.ts keepEngineWebView).
+    if (usesEngineWebView.has(remote.id)) await keepEngineWebView(`${remote.name}: the extension uses a WebView`);
     try {
       return await gqlRun<T>(doc, vars, timeoutMs);
     } catch (e) {
       // Website cookies cannot fix the engine's own login, permissions or schema. In particular a
       // partially executed GraphQL mutation must not be replayed by the quiet-WebView retry either.
       if (e instanceof EngineAuthError || e instanceof EngineRefusedError || [401, 403].includes((e as GqlError)?.status ?? 0)) throw e;
+      if (isEngineAsleep(e)) throw e;
+      // An extension that runs a WebView of its own (MangaFire's captcha solver) on a low-memory engine still without
+      // Chromium: Suwayomi answers "CEF is disabled". Have the engine restarted with it and try once more.
+      if (needsWebViewEngine(e)) {
+        usesEngineWebView.add(remote.id);
+        await ensureEngineWebView(`${remote.name}: the extension asked for a WebView`);
+        return gqlRun<T>(doc, vars, timeoutMs);
+      }
       const home = remote.homeUrl?.trim();
       if (!home || !(needsBrowserCheck(e) || siteWasOpened(remote.id)) || !(await passSiteCheck(remote.id, home))) throw e;
       return gqlRun<T>(doc, vars, timeoutMs);

@@ -51,7 +51,7 @@ test('the desktop pin is a Suwayomi release tag', () => {
  */
 test('every engine image is the pinned version', () => {
   for (const file of IMAGE_FILES) {
-    const tags = [...read(file).matchAll(/ghcr\.io\/(?:suwayomi\/suwayomi-server:|angelosha\/uchiyomi:engine-)([^\s"'<]+)/g)].map((m) => m[1]);
+    const tags = [...read(file).matchAll(/ghcr\.io\/(?:suwayomi\/suwayomi-server:|angelosha\/uchiyomi:engine-)([^\s"'<}]+)/g)].map((m) => m[1]);
     assert.ok(tags.length > 0, `${file} no longer names the engine image; if it moved, update this list`);
     for (const tag of tags) {
       assert.equal(tag, PIN, `${file} runs suwayomi-server:${tag}, but the pin is ${PIN}: that engine would migrate the shared data ahead of (or behind) every other setup`);

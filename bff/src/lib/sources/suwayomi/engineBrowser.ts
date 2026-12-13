@@ -8,6 +8,7 @@
 // of bytes), `addressChange`, `load`, `statusChange` and `consoleMessage`. ⚠️ One browser, one client: a second client
 // closes the first ("Other client connected"), so siteSessions.ts keeps one page at a time.
 import { suwayomiBase, suwayomiBrowserHeaders } from './client';
+import { ensureEngineWebView } from './supervisor';
 
 /** What the page sends back, as far as Uchiyomi uses it. */
 export interface BrowserEvents {
@@ -63,6 +64,9 @@ const CLOSE_MS = 5_000;
  * Suwayomi v2's WebView, or one that refuses the login -- so the caller can say so instead of waiting.
  */
 export const openEngineBrowser: BrowserOpener = async (events) => {
+  // A low-memory engine runs without Chromium until a WebView is asked for: have it restarted with one first, which
+  // can take longer than the connect time below allows (supervisor.ts). Nothing on the standard image.
+  await ensureEngineWebView('Open site');
   const deadline = Date.now() + CONNECT_MS;
   const headers = await suwayomiBrowserHeaders(AbortSignal.timeout(CONNECT_MS));
   const remaining = deadline - Date.now();

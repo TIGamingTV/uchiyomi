@@ -210,6 +210,8 @@ export function engineLine(s: ExtStatus): { state: Headline; tone: Tone; label: 
   // Health → Extension engine quotes it and says what to do. Reintroduce by dropping this line: the strip reads "Ready"
   // over an engine none of whose extensions can load ("an engine that refuses" in extensions.test.ts).
   if (h === 'ready' && s.refused?.length) return { state: h, tone: 'problem', label: tr('Not compatible with this Uchiyomi') };
+  // A low-memory engine asleep (docs/extensions.md#memory): fine, and started again by the next search or download.
+  if (h === 'ready' && s.sleeping) return { state: h, tone: 'ok', label: tr('Asleep to save memory') };
   if (h === 'ready') return { state: h, tone: 'ok', label: tr('Ready') };
   if (h === 'unreachable') return { state: h, tone: 'problem', label: tr('The extension engine isn’t answering') };
   if (h === 'switched_off') return { state: h, tone: 'off', label: tr('Extensions are turned off') };

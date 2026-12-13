@@ -39,6 +39,7 @@ import { getSource, type SourceChapter } from './sources';
 import { isDisabled, blockedNow, classify } from './sourceHealth';
 import { followerLimit } from './followLimit';
 import { numberHiddenNow } from './hiddenChapters';
+import { isEngineAsleep } from './sources/suwayomi/supervisor';
 
 export interface FallbackInput {
   seriesId: string;
@@ -105,8 +106,10 @@ export type FallbackOutcome =
    * copy's source is refusing this run and no other copy could be asked (`refusing`). The second is the
    * old loops' `continue`: the chapter was never asked, so it is not a failure and earns no ledger row. `hidden`: an
    * admin hid its number from the series (#240), before the queue reached it or while it waited at the source's door.
+   * `asleep`: a low-memory extension engine was asleep (or restarting) for a run that may not wake it -- finishing
+   * downloads rides along (lib/sources/suwayomi/supervisor.ts) -- and no other copy could be asked. Not asked either.
    */
-  | { kind: 'skipped'; why: 'on_disk' | 'refusing' | 'paused' | 'hidden' }
+  | { kind: 'skipped'; why: 'on_disk' | 'refusing' | 'paused' | 'hidden' | 'asleep' }
   | { kind: 'partial'; via: string; pages: number; missing: number[]; chapterUsed: SourceChapter; switched?: { from: string; why: string } }
   | { kind: 'failed'; via: string; err: any };
 
@@ -185,10 +188,12 @@ async function tryEachCopy(f: FallbackInput, offered: PartialHold[]): Promise<Fa
   // The hold with the fewest missing pages across every copy asked. Kept, not written, until the end.
   let best = null as { hold: PartialHold; via: string; chapter: SourceChapter } | null;
   let asked = 0;
+  /** A copy on a low-memory engine that was asleep for this run (supervisor.ts): not asked, nothing learnt. */
+  let asleep = false;
 
   const attempt = async (
     ch: SourceChapter, src: string, chosen = false,
-  ): Promise<{ file: string; pages: number } | null | 'failed' | { preflight: DownloadPreflightReason }> => {
+  ): Promise<{ file: string; pages: number } | null | 'failed' | 'asleep' | { preflight: DownloadPreflightReason }> => {
     let done: { file: string; pages: number } | null;
     try {
       done = await downloadChapter(
@@ -199,6 +204,10 @@ async function tryEachCopy(f: FallbackInput, offered: PartialHold[]): Promise<Fa
       // Refused before fetchChapter began: no request, no source failure, and no onAsked/rest/backoff. A
       // non-paused refusal merely removes this stale copy and lets a currently authorised alternate win.
       if (e instanceof DownloadPreflightError) return { preflight: e.reason };
+      // The extension engine asleep, for a run that may not wake it: the site was never asked. Neither a failure of
+      // the chapter (no ledger row, no try towards the retry cap) nor a reason to hunt another source for it.
+      // Reintroduce by dropping this: "an engine asleep is not a failed chapter" in chapterFallback.int.test.ts.
+      if (isEngineAsleep(e)) { asleep = true; return 'asleep'; }
       asked++;
       f.onAsked?.(src, e);
       // The library disk at its floor is nobody's fault here, and no other source can fix it.
@@ -225,7 +234,8 @@ async function tryEachCopy(f: FallbackInput, offered: PartialHold[]): Promise<Fa
   // hunt, which only follows a real failure of the chosen copy. Reintroduce by asking the chosen copy whatever its
   // source: "a copy on a source switched off mid-run is never asked" in chapterFallback.int.test.ts finds it asked.
   const off = !f.refusing.has(via) && await isDisabled(via).catch(() => false);
-  const switched = () => ({ from: via, why: first ? whyOf(first.err) : off ? 'off' : 'refusing' });
+  let chosenAsleep = false;
+  const switched = () => ({ from: via, why: first ? whyOf(first.err) : off ? 'off' : chosenAsleep ? 'asleep' : 'refusing' });
   const tookFrom = (to: string, missing: number[]) => console.log(
     `[download] ${label}: took from ${to} after ${via} failed (${switched().why})${missing.length ? `, saved with ${missing.length} page${missing.length === 1 ? '' : 's'} missing` : ''}`,
   );
@@ -237,8 +247,9 @@ async function tryEachCopy(f: FallbackInput, offered: PartialHold[]): Promise<Fa
     if (!(await admitted())) return { kind: 'skipped', why: 'paused' };
     const r = await attempt(f.chapter, via, true);
     if (r === null) return { kind: 'skipped', why: 'on_disk' };
+    if (r === 'asleep') chosenAsleep = true;
     if (typeof r === 'object' && 'preflight' in r && ends(r.preflight)) return ends(r.preflight)!;
-    if (r !== 'failed' && !(typeof r === 'object' && 'preflight' in r)) return { kind: 'landed', via, pages: r.pages, chapterUsed: f.chapter };
+    if (r !== 'failed' && r !== 'asleep' && !(typeof r === 'object' && 'preflight' in r)) return { kind: 'landed', via, pages: r.pages, chapterUsed: f.chapter };
   }
 
   // ── 3. the same number from another followed source ───────────────────────────────────────────────
@@ -264,6 +275,7 @@ async function tryEachCopy(f: FallbackInput, offered: PartialHold[]): Promise<Fa
         if (ends(r.preflight)) return ends(r.preflight)!;
         continue;
       }
+      if (r === 'asleep') continue;
       tried++;
       if (r === 'failed') continue;
       tookFrom(src, []);
@@ -290,7 +302,7 @@ async function tryEachCopy(f: FallbackInput, offered: PartialHold[]): Promise<Fa
         const r = await attempt(found, src);
         if (r === null) return { kind: 'skipped', why: 'on_disk' };
         if (typeof r === 'object' && 'preflight' in r && ends(r.preflight)) return ends(r.preflight)!;
-        if (r !== 'failed' && !(typeof r === 'object' && 'preflight' in r)) {
+        if (r !== 'failed' && r !== 'asleep' && !(typeof r === 'object' && 'preflight' in r)) {
           tookFrom(src, []);
           return { kind: 'landed', via: src, pages: r.pages, chapterUsed: found, switched: switched() };
         }
@@ -322,7 +334,7 @@ async function tryEachCopy(f: FallbackInput, offered: PartialHold[]): Promise<Fa
   // ── 6. nothing ────────────────────────────────────────────────────────────────────────────────────
   // Not asked at all -- the source is refusing and there was nothing else to ask -- is not a failure of
   // the chapter, and must not cost it an attempt against the retry cap.
-  if (!asked) return { kind: 'skipped', why: 'refusing' };
+  if (!asked) return { kind: 'skipped', why: asleep ? 'asleep' : 'refusing' };
   const fail = first ?? last!;
   return { kind: 'failed', via: fail.via, err: fail.err };
 }

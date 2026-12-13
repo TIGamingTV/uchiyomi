@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+**The extension engine uses less memory, and can sleep while nothing uses it.**
+
+### Sources
+
+- The compose files start the engine's JVM with the G1 collector, its threads capped, in place of the serial collector. G1 hands heap it no longer needs back to the system. Measured with 9 extensions after browsing and reading through each: about 400 MB against 516 MB. `SUWAYOMI_JAVA_OPTS` still overrides it ([docs/extensions.md#memory](docs/extensions.md#memory)).
+- `SUWAYOMI_IMAGE` runs another build of the engine on the same data: a low-memory image with a supervisor in front of the engine. It starts the engine without Chromium until Open site or an extension needs a WebView (MangaFire's captcha solver, for one), and with `SUWAYOMI_SLEEP=true` it stops the engine after `SUWAYOMI_IDLE_MINUTES` without a request. The next search, add or scheduled check starts it again: 2.7 s on the test machine. Measured: 325 MB awake without Chromium, about 10 MB asleep.
+- With such an image, Admin → Sources shows the engine's memory under its strip, with *Sleep when unused*, how long before it sleeps, and when the WebView runs. Health says *Asleep to save memory* and never wakes it to look. Finishing downloads, the scout, the backup extensions' upkeep, the page-cache keeper and the admin pages' refreshes leave a sleeping engine alone, and no source is put in a cooldown because the engine was asleep.
+- The engine's own web page is switched off in the compose files (`WEB_UI_ENABLED=false`), as it already was on CasaOS and Unraid. Its port was never published.
+- The engine's healthcheck asks a low-memory image's supervisor, which answers without waking the engine, and falls back to the engine itself on the standard image.
+
+### Upgrading
+
+- Compose: take the new `docker-compose.yml`, or change the engine's `JAVA_TOOL_OPTIONS` to `-Xmx768m -XX:+UseG1GC -XX:ParallelGCThreads=2 -XX:ConcGCThreads=1` (or set `SUWAYOMI_JAVA_OPTS`).
+- The low-memory image is opt-in: set `SUWAYOMI_IMAGE` (and `SUWAYOMI_SLEEP=true` for sleep), then `docker compose up -d uchiyomi-suwayomi`.
+
 ## v0.111.1 — 2026-12-08
 
 **Keiyoushi extensions install again.** The extension engine now converts extensions built with R8, such as the Keiyoushi Runtime, into code Java accepts. Before, they failed at install with `java.lang.VerifyError`.
