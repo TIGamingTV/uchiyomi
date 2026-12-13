@@ -244,6 +244,25 @@ test('a cooling candidate waits for the next look, with nothing remembered about
   assert.equal((await verdicts())[GOOD], undefined);
 });
 
+test('an engine asleep mid-look is deferred, not unreachable', { skip }, async () => {
+  // The scout rides along with a low-memory extension engine (lib/sources/suwayomi/supervisor.ts). Asleep, or restarting,
+  // after the look began: its search fails with EngineAsleepError before the site is asked. Reintroduce by recording it
+  // like any search that did not answer: GOOD is remembered `unreachable`, and not asked for this series for a day.
+  const { unregisterAdapter, registerAdapter } = await import('../src/lib/sources');
+  const { EngineAsleepError } = await import('../src/lib/sources/suwayomi/supervisor');
+  unregisterAdapter(GOOD);
+  registerAdapter({ ...adapter(GOOD, { hit: TITLE }), async search() { throw new EngineAsleepError('draining'); } } as any);
+  try {
+    const out = await sc.runScout(SER);
+    assert.equal(out.verdict, 'deferred', JSON.stringify(out));
+    assert.equal((await verdicts())[GOOD], undefined, 'nothing remembered about the source');
+    assert.deepEqual(await follows(), []);
+  } finally {
+    unregisterAdapter(GOOD);
+    registerAdapter(adapter(GOOD, { hit: TITLE }) as any);
+  }
+});
+
 test('a source an admin unfollowed is not followed again', { skip }, async () => {
   const Fastify = (await import('fastify')).default;
   const jwt = (await import('@fastify/jwt')).default;
