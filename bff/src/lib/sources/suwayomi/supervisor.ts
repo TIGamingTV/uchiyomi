@@ -75,11 +75,14 @@ interface Known {
 }
 
 let known: Known = { present: null, state: null, at: 0 };
+/** When keepEngineWebView last found the engine up with its WebView asked for: 0 for not since it was last seen down. */
+let webviewKeptAt = 0;
 
 /** For tests. */
 export function forgetSupervisor(): void {
   known = { present: null, state: null, at: 0 };
   waking = null;
+  webviewKeptAt = 0;
 }
 
 /** Is a supervisor in front of the engine, as last seen. */
@@ -105,6 +108,7 @@ export function noteEngineResponse(r: Response): void {
   }
   const state = r.headers.get('x-engine-state') as SupervisorState | null;
   known = { present: true, state: state ?? known.state, at: Date.now() };
+  if (state && state !== 'running') webviewKeptAt = 0; // down or restarting: its next start may be slim
 }
 
 function controlUrl(path: string): string {
@@ -146,6 +150,7 @@ export async function readSupervisor(timeoutMs = 3000): Promise<SupervisorStatus
   try {
     const s = (await r.json()) as SupervisorStatus;
     known = { present: true, state: s.state, at: Date.now() };
+    if (s.state !== 'running' || s.mode !== 'webview') webviewKeptAt = 0;
     return s;
   } catch {
     return null;
@@ -189,6 +194,26 @@ export async function ensureEngineWebView(reason = 'a site needs the WebView'): 
     const r = await control('webview', { method: 'POST', headers: controlHeaders({ 'x-engine-reason': reason.slice(0, 200) }), timeoutMs: WAKE_MS });
     await noteControlAnswer(r);
   } catch { /* the socket that follows says what happened */ }
+}
+
+/** Well inside the supervisor's WebView idle time (ENGINE_WEBVIEW_IDLE_MINUTES, 10 by default, 1 at the least). */
+const KEEP_WEBVIEW_MS = 45_000;
+
+/**
+ * Before a request of a source whose extension runs a WebView inside the engine (MangaFire's captcha solver,
+ * sources.ts): the supervisor cannot see that use -- it is not its /api/v1/webview -- so in on-demand mode it would put
+ * the engine back to slim after its WebView idle time while the source is still in use, and the next request would
+ * fail with "CEF is disabled" and restart it again. Asking for the WebView now and then, while such a source is used,
+ * keeps it. At most every KEEP_WEBVIEW_MS; never for a look (`peek`), and never to wake a sleeping engine for work
+ * riding along.
+ */
+export async function keepEngineWebView(reason: string): Promise<void> {
+  if (!supervisorPresent()) return;
+  const p = engineWakePolicy();
+  if (p === 'peek' || (p === 'ride' && known.state !== 'running')) return;
+  if (known.state === 'running' && Date.now() - webviewKeptAt < KEEP_WEBVIEW_MS) return;
+  await ensureEngineWebView(reason);
+  webviewKeptAt = known.state === 'running' ? Date.now() : 0;
 }
 
 /**

@@ -12,6 +12,7 @@ import { cfSession } from './sources/flaresolverr';
 import { DL_ROOT, XML_FORBIDDEN } from './library';
 import { beginDownload, startedDownload, endDownload, holdPartial, pagesProgress } from './downloadActivity';
 import { classify, noteStage, reportOk, reportFail, SourceStatus } from './sourceHealth';
+import { isEngineAsleep } from './sources/suwayomi/supervisor';
 import { withGate } from './gate';
 import { imageExt } from './imageExt';
 import { writeAtomic } from './fsAtomic';
@@ -697,7 +698,7 @@ async function fetchChapter(
     } catch (e) {
       const s = classify(e);
       if (s) await reportFail(input.sourceId, s, (e as Error)?.message || 'archive failed');
-      void noteStage(input.sourceId, 'pages', 'fail', { error: (e as Error)?.message || 'archive failed' });
+      if (!isEngineAsleep(e)) void noteStage(input.sourceId, 'pages', 'fail', { error: (e as Error)?.message || 'archive failed' });
       throw e;
     }
     if (archived) {
@@ -712,8 +713,9 @@ async function fetchChapter(
     const s = classify(e);
     if (s) await reportFail(input.sourceId, s, (e as Error)?.message || 'getPageUrls failed');
     // #115: evidence whatever classify() makes of it. An extension's own exception classifies as nothing, so
-    // the cooldown never saw it and neither did Health; the stage note sees everything and escalates nothing.
-    void noteStage(input.sourceId, 'pages', 'fail', { error: (e as Error)?.message || 'getPageUrls failed' });
+    // the cooldown never saw it and neither did Health; the stage note sees everything and escalates nothing. Except a
+    // low-memory engine asleep for a run riding along (sources/suwayomi/supervisor.ts): that says nothing about the site.
+    if (!isEngineAsleep(e)) void noteStage(input.sourceId, 'pages', 'fail', { error: (e as Error)?.message || 'getPageUrls failed' });
     // v0.79.0: a site saying "slow down" (429) or "no" (403) to a chapter's page list is the same refusal as saying it to
     // the page images. The run stops asking that source, the ledger files it as a refusal (Finish downloads on their own
     // gives one twelve tries, lib/finishDownloads.ts) and the pace slows. Rethrown bare, it read as a broken chapter:
