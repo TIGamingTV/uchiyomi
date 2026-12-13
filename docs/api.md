@@ -3052,8 +3052,22 @@ version. Since the same release, a repository is the engine's own *extension sto
 lists the stores by the engine's spelling of each address (the `repo.json` beside a pasted `index.min.json`), and the
 add and remove answer as before.
 
+**Engine memory (a low-memory engine image, docs/extensions.md#memory).** An engine whose image runs the supervisor
+(`SUWAYOMI_IMAGE`) starts without Chromium until a site needs a WebView, and can sleep while unused. `GET
+/api/admin/extensions/memory` answers `{ present: false }` for the standard image and otherwise `{ present: true, state,
+mode, settings, defaults, overridden, serverBytes, containerBytes, sleepsAt, lastActivity }`: `state` is `asleep`,
+`starting`, `running`, `draining`, `stopping` or `failed`; `mode` is `slim` or `webview`; `settings` and `defaults` are
+`{ sleep, idleMinutes, webview }` (`webview`: `off`, `on-demand` or `always`), `defaults` being the container's own
+(`SUWAYOMI_SLEEP`, `SUWAYOMI_IDLE_MINUTES`, `SUWAYOMI_WEBVIEW`) and `overridden` whether settings saved here replace
+them. Reading never wakes the engine. `POST` with any of `{ sleep, idleMinutes, webview }`, or `{ reset: true }` to go
+back to the container's, answers the same; **409** `no_supervisor` on the standard image, **502** `engine_login` when
+the supervisor refuses the engine's login (`SUWAYOMI_USERNAME` / `SUWAYOMI_PASSWORD`) or `unreachable`. Audited as
+`extension.memory`. With a supervisor, the status above also carries `sleeping` and `memory` (the same object), and
+Health's *Extension engine* row reads *Asleep to save memory* rather than asking a sleeping engine anything.
+
 ```
 GET    /api/admin/extensions/status      GET    /api/admin/extensions/catalog
+GET    /api/admin/extensions/memory      POST   /api/admin/extensions/memory
 POST   /api/admin/extensions/catalog/:pkgName
 POST   /api/admin/extensions/solver
 POST   /api/admin/extensions/update-all

@@ -62,7 +62,8 @@ import {
 import { getHiddenLangs, setSourcesEnabled, adoptExtensionSources, langOverview, turnOnExtensionSources } from '../lib/sources/suwayomi/langs';
 import { lastSuwayomiLoad, limitLeftSomethingOut, rememberMissing } from '../lib/sources/suwayomi/register';
 import { EngineRefusedError } from '../lib/sources/suwayomi/client';
-import { engineStatusReport, connectEngineSolver } from '../lib/extensionEngine';
+import { engineStatusReport, connectEngineSolver, memoryView } from '../lib/extensionEngine';
+import { readSupervisor, writeSupervisor } from '../lib/sources/suwayomi/supervisor';
 import { currentLimits } from '../lib/limits';
 import { env } from '../env';
 import { oidcEnabled, oidcName } from '../lib/oidc';
@@ -4205,6 +4206,41 @@ export default async function adminRoutes(app: FastifyInstance) {
     if (!r.ok) return reply.code(r.status).send({ error: r.error, message: r.message });
     await logAudit('extension.solver', { userId: userIdOf(req), detail: r.audit, req });
     return { ok: true, enabled: r.enabled, wiring: r.wiring };
+  });
+
+  // Admin -> Sources, the engine strip: a low-memory engine's supervisor (lib/sources/suwayomi/supervisor.ts) -- whether it
+  // sleeps when unused, after how long, and when it runs its WebView. `present: false` on the standard image, which
+  // has none of it; the page then shows nothing. Reading never wakes the engine.
+  app.get('/api/admin/extensions/memory', async (_req, reply) => {
+    if (needExt(reply)) return reply;
+    const s = await readSupervisor();
+    return s ? { present: true, ...memoryView(s) } : { present: false };
+  });
+
+  app.post('/api/admin/extensions/memory', async (req, reply) => {
+    if (needExt(reply)) return reply;
+    const b = z.object({
+      sleep: z.boolean().optional(),
+      idleMinutes: z.number().int().min(1).max(1440).optional(),
+      webview: z.enum(['off', 'on-demand', 'always']).optional(),
+      reset: z.boolean().optional(),
+    }).strict().safeParse(req.body);
+    if (!b.success) return reply.code(400).send({ error: 'bad_request' });
+    if (!(await readSupervisor())) {
+      return reply.code(409).send({ error: 'no_supervisor', message: 'This extension engine has no memory settings: it is not a low-memory image.' });
+    }
+    try {
+      const s = await writeSupervisor(b.data);
+      await logAudit('extension.memory', { userId: userIdOf(req), detail: b.data, req });
+      return { present: true, ...memoryView(s) };
+    } catch (e) {
+      const status = (e as { status?: number }).status;
+      // 401: the engine's own login (SUWAYOMI_USERNAME / SUWAYOMI_PASSWORD) is what the supervisor checks.
+      return reply.code(status === 401 ? 502 : status === 400 ? 400 : 502).send({
+        error: status === 401 ? 'engine_login' : status === 400 ? 'bad_request' : 'unreachable',
+        message: (e as Error)?.message || 'The extension engine did not answer.',
+      });
+    }
   });
 
   app.post('/api/admin/extensions/catalog/:pkgName', async (req, reply) => {

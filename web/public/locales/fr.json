@@ -2,7 +2,7 @@
   "_meta": {
     "language": "fr",
     "note": "Machine-assisted translation, reviewed for tone but not by a native speaker. Corrections are very welcome: edit this file and open a pull request. Keys are the English source strings, so a missing entry falls back to English.",
-    "strings": 4840
+    "strings": 4853
   },
   "1 check found something": "1 vérification a trouvé quelque chose",
   "1 member": "1 membre",
@@ -4843,5 +4843,18 @@
   "The stored value could not be read. Enter it again.": "La valeur enregistrée n’a pas pu être lue. Saisissez-la à nouveau.",
   "Could not load these settings.": "Impossible de charger ces réglages.",
   "Auto Update?": "Mise à jour automatique ?",
-  "Let the nightly sweep fetch new chapters from this source.": "Laisser la passe de chapitres nocturne récupérer les nouveaux chapitres de cette source."
+  "Let the nightly sweep fetch new chapters from this source.": "Laisser la passe de chapitres nocturne récupérer les nouveaux chapitres de cette source.",
+  "Asleep to save memory": "En veille pour économiser la mémoire",
+  "Asleep to save memory (v{version})": "En veille pour économiser la mémoire (v{version})",
+  "It starts again by itself when a search, a download or a scheduled check needs an extension.": "Il redémarre tout seul dès qu’une recherche, un téléchargement ou une vérification planifiée a besoin d’une extension.",
+  "Asleep": "En veille",
+  "Uses {size} now": "Utilise {size} en ce moment",
+  "Memory": "Mémoire",
+  "Sleep when unused": "Mettre en veille quand inutilisé",
+  "Sleeps after": "En veille après",
+  "WebView": "WebView",
+  "Only when a site needs it": "Seulement quand un site en a besoin",
+  "Always on": "Toujours actif",
+  "Use the container’s settings": "Utiliser les réglages du conteneur",
+  "Asleep, the extension engine uses no memory. The next search or download starts it again and waits a few seconds for it.": "En veille, le moteur d’extensions n’utilise aucune mémoire. La prochaine recherche ou le prochain téléchargement le redémarre et l’attend quelques secondes."
 }

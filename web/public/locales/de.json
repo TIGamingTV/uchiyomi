@@ -2,7 +2,7 @@
   "_meta": {
     "language": "de",
     "note": "Machine-assisted translation, reviewed for tone but not by a native speaker. Corrections are very welcome: edit this file and open a pull request. Keys are the English source strings, so a missing entry falls back to English.",
-    "strings": 4840
+    "strings": 4853
   },
   "1 check found something": "1 Prüfung hat etwas gefunden",
   "1 member": "1 Mitglied",
@@ -4843,5 +4843,18 @@
   "The stored value could not be read. Enter it again.": "Der gespeicherte Wert konnte nicht gelesen werden. Gib ihn erneut ein.",
   "Could not load these settings.": "Diese Einstellungen konnten nicht geladen werden.",
   "Auto Update?": "Automatisch aktualisieren?",
-  "Let the nightly sweep fetch new chapters from this source.": "Lass den nächtlichen Kapiteldurchlauf neue Kapitel von dieser Quelle holen."
+  "Let the nightly sweep fetch new chapters from this source.": "Lass den nächtlichen Kapiteldurchlauf neue Kapitel von dieser Quelle holen.",
+  "Asleep to save memory": "Schläft, um Speicher zu sparen",
+  "Asleep to save memory (v{version})": "Schläft, um Speicher zu sparen (v{version})",
+  "It starts again by itself when a search, a download or a scheduled check needs an extension.": "Sie startet von selbst wieder, sobald eine Suche, ein Download oder eine geplante Prüfung eine Erweiterung braucht.",
+  "Asleep": "Schläft",
+  "Uses {size} now": "Belegt gerade {size}",
+  "Memory": "Speicher",
+  "Sleep when unused": "Bei Nichtnutzung schlafen",
+  "Sleeps after": "Schläft nach",
+  "WebView": "WebView",
+  "Only when a site needs it": "Nur wenn eine Website sie braucht",
+  "Always on": "Immer an",
+  "Use the container’s settings": "Einstellungen des Containers verwenden",
+  "Asleep, the extension engine uses no memory. The next search or download starts it again and waits a few seconds for it.": "Im Schlaf belegt die Erweiterungs-Engine keinen Speicher. Die nächste Suche oder der nächste Download startet sie wieder und wartet ein paar Sekunden auf sie."
 }

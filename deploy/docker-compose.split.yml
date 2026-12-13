@@ -166,7 +166,9 @@ services:
   # tag moves only with a release that says so (back up first: docs/extensions.md#updating-the-engine). It is a JVM and
   # sits around 800MB of RAM.
   uchiyomi-suwayomi:
-    image: ghcr.io/angelosha/uchiyomi:engine-v2.4.2366
+    # SUWAYOMI_IMAGE runs another build of the same engine on the same data: a low-memory one that starts without
+    # Chromium until a site needs it and can sleep while unused (docs/extensions.md#memory). Keep its version the pin.
+    image: ${SUWAYOMI_IMAGE:-ghcr.io/angelosha/uchiyomi:engine-v2.4.2366}
     container_name: uchiyomi-suwayomi
     # The switch. EXTENSION_ENGINE=0 in .env, then `docker compose up -d`: this container is not run, and the app
     # (which reads the same variable) treats extensions as off. Its data stays in the volume; delete the line and
@@ -176,7 +178,7 @@ services:
     restart: unless-stopped
     # The engine is a JVM, and a JVM with no limit sizes its heap from the HOST's memory -- a quarter of it:
     # 15.7 GiB on a 62 GB machine, measured 2026-09-25 against this image -- so without a cap a small NAS is at
-    # its mercy (discussion #72). JAVA_TOOL_OPTIONS below caps the heap at 768 MB with the serial collector, as
+    # its mercy (discussion #72). JAVA_TOOL_OPTIONS below caps the heap at 768 MB, as
     # the desktop app does (desktop/src/engine.js). This ceiling has to hold the rest as well: Java's own native
     # memory, and the Chromium (the engine's WebView) and Xvfb that this image runs and the desktop app turns
     # off. Measured for #275, with 45 extensions on 12 cores: 1.4 GB after two days, 630 MB of it heap. Under
@@ -188,7 +190,11 @@ services:
       TZ: ${TZ:-UTC}
       # The heap cap itself. The image's startup script runs a bare `java -jar` with no options of its own, so
       # JAVA_TOOL_OPTIONS -- which every JVM reads when it starts -- is the way in.
-      JAVA_TOOL_OPTIONS: "${SUWAYOMI_JAVA_OPTS:--Xmx768m -XX:+UseSerialGC}"
+      # G1 hands heap it no longer needs back to the system (the image's own G1PeriodicGCInterval and heap-free
+      # ratios), where the serial collector keeps whatever a busy hour grew it to; its threads are capped so a
+      # many-core host does not add GC threads. Measured 2026-12-12, 9 extensions, after browsing and reading
+      # through each: 400 MB against 516 MB with -XX:+UseSerialGC.
+      JAVA_TOOL_OPTIONS: "${SUWAYOMI_JAVA_OPTS:--Xmx768m -XX:+UseG1GC -XX:ParallelGCThreads=2 -XX:ConcGCThreads=1}"
       # Two malloc arenas instead of glibc's up to eight per CPU. Each thread that allocates gets an arena of its
       # own, and what it frees stays there: in #275's engine 94 arenas held 428 MB, and side by side under the
       # same load two held 120 MB less (measured 2026-10-16). Read by the C library, not the startup script.
@@ -196,6 +202,14 @@ services:
       # Uchiyomi owns the library and does the downloading; this must never write into it.
       AUTO_DOWNLOAD_CHAPTERS: "false"
       DOWNLOAD_AS_CBZ: "true"
+      # Nothing opens the engine's own web page (its port is not published); Uchiyomi is the interface.
+      WEB_UI_ENABLED: "false"
+      # Read by a low-memory engine image only (SUWAYOMI_IMAGE); the standard image ignores them. Sleep stops the engine
+      # after the idle minutes and the next request starts it again; the WebView (Chromium) runs only while a site needs
+      # it. Admin -> Sources changes them while it runs.
+      ENGINE_SLEEP: ${SUWAYOMI_SLEEP:-false}
+      ENGINE_IDLE_MINUTES: ${SUWAYOMI_IDLE_MINUTES:-15}
+      ENGINE_WEBVIEW: ${SUWAYOMI_WEBVIEW:-on-demand}
       # The engine shares the bundled Cloudflare solver. Suwayomi has no browser of its own: a challenged
       # site makes it throw "Cloudflare bypass currently disabled" unless it is pointed at a FlareSolverr,
       # and it ships with that off. The image maps exactly these two variables into its server.conf.
@@ -213,7 +227,9 @@ services:
       # The image has bash but no curl, wget or nc, so bash opens the socket itself. 401 counts as alive:
       # the engine is up, it just has authentication switched on. A JVM takes a while to come up, hence the
       # long start period; before this `docker ps` could not tell "still starting" from "broken".
-      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/4567; printf 'GET /api/v1/settings/about HTTP/1.0\\r\\n\\r\\n' >&3; head -1 <&3 | grep -qE ' (200|401) '"]
+      # A low-memory image (SUWAYOMI_IMAGE) answers /__supervisor/health without waking a sleeping engine; the standard
+      # image does not know that path (404, or 401 with authentication on) and is asked its about endpoint instead.
+      test: ["CMD", "bash", "-c", "h() { exec 3<>/dev/tcp/127.0.0.1/4567 && printf 'GET %s HTTP/1.0\\r\\n\\r\\n' \"$$1\" >&3 && head -1 <&3; }; case \"$$(h /__supervisor/health)\" in *' 200 '*) exit 0;; *' 503 '*) exit 1;; esac; h /api/v1/settings/about | grep -qE ' (200|401) '"]
       interval: 60s
       timeout: 10s
       retries: 3

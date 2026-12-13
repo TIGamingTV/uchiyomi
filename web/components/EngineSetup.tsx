@@ -12,6 +12,7 @@
 // Working, it is a slim strip (EngineReady): the engine and its Cloudflare helper side by side, each with its state
 // and at most one line and one key, the steps to turn the engine off behind the engine's ⋯. They were a small mark
 // in the corner and a foot under a 1,400-row list, the first thing an admin comes to ask.
+import { EngineMemory } from '@/components/EngineMemory';
 import { useEffect, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api';
@@ -307,10 +308,12 @@ export function EngineReady({ status, desktop }: { status: ExtStatus; desktop: b
     }
   };
 
-  const helperTone = said ? (said.ok ? 'ok' : 'problem') : helper?.tone ?? 'off';
+  const helperTone = said ? (said.ok ? 'ok' : 'problem') : status.sleeping ? 'off' : helper?.tone ?? 'off';
   // The helper's one line: what Connect answered, else why it is not connected (or, with no helper of Uchiyomi's to
   // share, what to set first), else nothing at all. A live region, so the answer to Connect is read out.
   const line = said ? said.text
+    // Asleep, the engine was not asked about its helper: say when it comes back rather than "no such setting".
+    : status.sleeping ? tr('It starts again by itself when a search, a download or a scheduled check needs an extension.')
     : helper?.action === 'set_url' ? withCode(tr('Set {name} on Uchiyomi first, then connect it here.'), { name: 'FLARESOLVERR_URL' })
     : helper ? helper.detail : tr('This engine has no Cloudflare helper setting.');
   return (
@@ -338,7 +341,8 @@ export function EngineReady({ status, desktop }: { status: ExtStatus; desktop: b
           <div className="min-w-0 flex-1">
             <p className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
               <span className="text-[13px] font-medium text-fog-100">{tr('Cloudflare helper')}</span>
-              <StatusMark tone={helperTone} label={said?.ok ? tr('Connected') : helper?.label ?? tr('Not available')} size="md" />
+              <StatusMark tone={helperTone}
+                label={said?.ok ? tr('Connected') : status.sleeping ? tr('Asleep') : helper?.label ?? tr('Not available')} size="md" />
             </p>
             <p role="status" className={`mt-1 text-[12px] leading-snug empty:hidden ${said ? (said.ok ? 'text-emerald-300' : 'text-red-300') : 'text-fog-500'}`}>
               {line}
@@ -351,6 +355,7 @@ export function EngineReady({ status, desktop }: { status: ExtStatus; desktop: b
           )}
         </div>
       </div>
+      {status.memory && <EngineMemory memory={status.memory} />}
       {/* Over the source limit: what is over, and the way under it. SUWAYOMI_MAX_SOURCES is the Docker install's
           variable, and desktop has no .env to raise it in; the name is copied into the sentence, never translated. */}
       {over && (

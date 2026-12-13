@@ -13,8 +13,9 @@ import { env } from '../env';
 import { isDesktop } from './desktop';
 import { installPlatform } from './platform';
 import {
-  aboutServer, engineRefusals, EngineRefusedError, gql, suwayomiConfigured, type EngineRefusal, type Gql,
+  aboutServer, engineRefusals, EngineRefusedError, gql, lastEngineVersion, suwayomiConfigured, type EngineRefusal, type Gql,
 } from './sources/suwayomi/client';
+import { engineSleeping, isEngineAsleep, peeking, readSupervisor, type SupervisorStatus } from './sources/suwayomi/supervisor';
 import { engineStanding, OLDEST_ENGINE, TESTED_ENGINE } from './sources/suwayomi/enginePin';
 import { engineHost, engineOffReason } from './sources/suwayomi/engineState';
 import {
@@ -91,23 +92,33 @@ export async function engineStatusReport() {
   let reachable = false;
   let error: string | undefined;
   const askedAt = Date.now();
-  try {
-    const about = await aboutServer();
-    version = about.version;
-    buildType = about.buildType ?? null;
+  // A low-memory engine (sources/suwayomi/supervisor.ts): this page polls, so it only looks -- a sleeping engine is
+  // shown asleep with the version it last gave, and an awake one is not kept up by an open tab.
+  const supervisor = await readSupervisor().catch(() => null);
+  let asleep = engineSleeping();
+  if (asleep) {
+    version = lastEngineVersion();
     reachable = true;
-  } catch (e) {
-    error = (e as Error)?.message || 'unreachable';
-    // A refusal is an answer: the engine is there, and it does not match this Uchiyomi.
-    if (e instanceof EngineRefusedError) reachable = true;
+  } else {
+    try {
+      const about = await peeking(() => aboutServer());
+      version = about.version;
+      buildType = about.buildType ?? null;
+      reachable = true;
+    } catch (e) {
+      error = (e as Error)?.message || 'unreachable';
+      // A refusal is an answer: the engine is there, and it does not match this Uchiyomi. So is being asleep.
+      if (e instanceof EngineRefusedError || isEngineAsleep(e)) reachable = true;
+      if (isEngineAsleep(e)) { asleep = true; error = undefined; version = lastEngineVersion(); }
+    }
+    // This look is a try of its own: Check again is this call, and so is every poll of the setup card.
+    noteSuwayomiTry(reachable, askedAt);
+    if (reachable && !asleep && !lastSuwayomiLoad()?.reachable) await retrySuwayomiNow().catch(() => null);
   }
-  // This look is a try of its own: Check again is this call, and so is every poll of the setup card.
-  noteSuwayomiTry(reachable, askedAt);
-  if (reachable && !lastSuwayomiLoad()?.reachable) await retrySuwayomiNow().catch(() => null);
   let solver: SolverView | undefined;
-  if (reachable) {
+  if (reachable && !asleep) {
     // Short: this is a page load, and a helper that cannot be read just leaves the line out.
-    solver = await getEngineSolver(gql, 5000).then((s) => solverView(s), () => undefined);
+    solver = await peeking(() => getEngineSolver(gql, 5000)).then((s) => solverView(s), () => undefined);
   }
   const counts = await one<{ enabled: number; known: number }>(
     `SELECT count(*) FILTER (WHERE enabled)::int AS enabled, count(*)::int AS known FROM suwayomi_sources`,
@@ -126,6 +137,29 @@ export async function engineStatusReport() {
     tested: TESTED_ENGINE, oldest: OLDEST_ENGINE, standing: engineStanding(version),
     refused: reachable ? engineRefusals() : [],
     ...(solver ? { solver } : {}),
+    ...(supervisor ? { sleeping: asleep, memory: memoryView(supervisor) } : {}),
+  };
+}
+
+/** Admin -> Sources, the engine strip: a low-memory engine's supervisor, as the page shows it. */
+export interface EngineMemoryView {
+  state: SupervisorStatus['state'];
+  mode: SupervisorStatus['mode'];
+  settings: SupervisorStatus['settings'];
+  defaults: SupervisorStatus['defaults'];
+  overridden: boolean;
+  serverBytes: number;
+  containerBytes: number;
+  sleepsAt: string | null;
+  lastActivity: string | null;
+}
+
+export function memoryView(s: SupervisorStatus): EngineMemoryView {
+  return {
+    state: s.state, mode: s.mode, settings: s.settings, defaults: s.defaults,
+    overridden: Object.keys(s.overrides ?? {}).length > 0,
+    serverBytes: s.memory?.serverBytes ?? 0, containerBytes: s.memory?.containerBytes ?? 0,
+    sleepsAt: s.sleepsAt ?? null, lastActivity: s.lastActivity ?? null,
   };
 }
 
@@ -178,6 +212,13 @@ export interface EngineProbe {
   solver: EngineSolver | null;
   /** What it refused, by operation (client.ts engineRefusals); empty while it takes everything Uchiyomi asks. */
   refused: EngineRefusal[];
+  /** A low-memory engine asleep: not asked, so `version` is the one it last gave and `solver` is unknown. */
+  sleeping?: boolean;
+}
+
+/** What Health says about a sleeping engine, without asking it. */
+function sleepingProbe(): EngineProbe {
+  return { reachable: true, sleeping: true, version: lastEngineVersion(), error: null, solver: null, refused: engineRefusals() };
 }
 
 let memo: { at: number; p: Promise<EngineProbe> } | null = null;
@@ -191,11 +232,15 @@ let memo: { at: number; p: Promise<EngineProbe> } | null = null;
  * pause holds every admin page that mounts it.
  */
 export function engineProbe(now: number = Date.now()): Promise<EngineProbe> {
+  // A low-memory engine asleep is not woken to be looked at (sources/suwayomi/supervisor.ts).
+  if (engineSleeping()) return Promise.resolve(sleepingProbe());
   if (memo && now - memo.at < PROBE_TTL_MS) return memo.p;
   // gql's own timeout, whatever each helper asks for: this is the one caller that must not wait.
   const run = (<T,>(query: string, variables: Record<string, unknown> = {}) => gql<T>(query, variables, PROBE_TIMEOUT_MS)) as Gql;
   const askedAt = Date.now();
-  const p = Promise.allSettled([aboutServer(run), getEngineSolver(run, PROBE_TIMEOUT_MS)]).then(([about, solver]) => {
+  // Peeking: a look never wakes the engine and never keeps it up; one that finds it asleep after all says so.
+  const p = peeking(() => Promise.allSettled([aboutServer(run), getEngineSolver(run, PROBE_TIMEOUT_MS)])).then(([about, solver]) => {
+    if (about.status === 'rejected' && isEngineAsleep(about.reason)) return sleepingProbe();
     // An engine that refuses aboutServer itself answered: reachable, and every bit as incompatible.
     const reachable = about.status === 'fulfilled' || about.reason instanceof EngineRefusedError;
     noteSuwayomiTry(reachable, askedAt);

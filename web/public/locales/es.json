@@ -2,7 +2,7 @@
   "_meta": {
     "language": "es",
     "note": "Machine-assisted translation, reviewed for tone but not by a native speaker. Corrections are very welcome: edit this file and open a pull request. Keys are the English source strings, so a missing entry falls back to English.",
-    "strings": 4840
+    "strings": 4853
   },
   "1 check found something": "1 comprobación encontró algo",
   "1 member": "1 miembro",
@@ -4843,5 +4843,18 @@
   "The stored value could not be read. Enter it again.": "No se pudo leer el valor guardado. Introdúcelo de nuevo.",
   "Could not load these settings.": "No se pudieron cargar estos ajustes.",
   "Auto Update?": "¿Actualizar automáticamente?",
-  "Let the nightly sweep fetch new chapters from this source.": "Deja que el barrido nocturno de capítulos descargue los capítulos nuevos de esta fuente."
+  "Let the nightly sweep fetch new chapters from this source.": "Deja que el barrido nocturno de capítulos descargue los capítulos nuevos de esta fuente.",
+  "Asleep to save memory": "Dormido para ahorrar memoria",
+  "Asleep to save memory (v{version})": "Dormido para ahorrar memoria (v{version})",
+  "It starts again by itself when a search, a download or a scheduled check needs an extension.": "Vuelve a arrancar sola cuando una búsqueda, una descarga o una comprobación programada necesita una extensión.",
+  "Asleep": "Dormido",
+  "Uses {size} now": "Usa {size} ahora",
+  "Memory": "Memoria",
+  "Sleep when unused": "Dormir cuando no se usa",
+  "Sleeps after": "Se duerme tras",
+  "WebView": "WebView",
+  "Only when a site needs it": "Solo cuando un sitio lo necesita",
+  "Always on": "Siempre activo",
+  "Use the container’s settings": "Usar los ajustes del contenedor",
+  "Asleep, the extension engine uses no memory. The next search or download starts it again and waits a few seconds for it.": "Dormido, el motor de extensiones no usa memoria. La siguiente búsqueda o descarga lo vuelve a arrancar y espera unos segundos por él."
 }

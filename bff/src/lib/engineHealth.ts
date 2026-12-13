@@ -47,6 +47,8 @@ export interface EngineCheckDeps {
   solverAnswering?: boolean | null;
   /** What the engine refused, by operation, in its own words (client.ts engineRefusals). */
   refused?: EngineRefusal[];
+  /** A low-memory engine's supervisor says it is asleep (sources/suwayomi/supervisor.ts). Only looked at while `up`. */
+  sleeping?: boolean;
   /** Where it runs, for the steps that change its version (platform.ts). Absent: the steps for "somewhere else". */
   platform?: InstallPlatform;
   /** The versions it is compared with; enginePin.ts's unless a test says otherwise. */
@@ -204,6 +206,16 @@ export function extensionEngine(d: EngineCheckDeps): HealthCheck | null {
   // Reintroduce by dropping this branch: "a refusal is Not compatible, never Not answering" in engineHealth.test.ts
   // reads "Ready".
   if (d.state === 'incompatible') return incompatible(d, standing);
+  // A low-memory engine asleep (sources/suwayomi/supervisor.ts) is fine, and nothing was asked to find that out: Health
+  // never wakes it. Its version is the one it last gave.
+  if (d.sleeping) {
+    return withVersion({
+      id: ID, title: TITLE, status: 'ok',
+      ...summaryOf([say('engine.sleeping', { version: d.version || null })]),
+      ...noteOf([say('engine.sleepingNote')]),
+      items: [],
+    }, versionItem(d, standing));
+  }
   return withVersion(up(d), versionItem(d, standing));
 }
 
@@ -332,6 +344,7 @@ export async function extensionEngineCheck(): Promise<HealthCheck | null> {
   const solverAnswering = viaOurs ? (await solverPingShared()).main.ok : null;
   return extensionEngine({
     state: !probe.reachable ? 'unreachable' : refused.length ? 'incompatible' : 'up',
+    sleeping: !!probe.sleeping,
     linked, desktop,
     ourSolver: ours,
     version: probe.version,

@@ -47,6 +47,7 @@ import { visibleToAll } from './visibility';
 import { verdictsFor, verdictHolds, verdictExpires, recordVerdict } from './scoutMemory';
 import { solverQueueing } from './sources/flaresolverr';
 import { engineState } from './sources/suwayomi/engineState';
+import { engineSleeping } from './sources/suwayomi/supervisor';
 import { runtime } from './runtime';
 import { findRunning } from './findSources';
 import { CHAPTER_RETRY_CAP, seriesIsMonitored } from './updater';
@@ -354,7 +355,9 @@ export async function runScout(seriesId: string, ask: ScoutAsk = {}): Promise<Sc
     const st = poolStanding.get(src.id) ?? 'usable';
     if (st === 'off' || st === 'not_loaded' || st === 'failing') continue;
     // Not now, and nothing is said about it: the next look asks it.
-    if (st === 'cooling' || (src.requiresCloudflare && solverQueueing()) || (src.id.startsWith('sw:') && engineState() !== 'up')) {
+    // A low-memory engine asleep (supervisor.ts) is the same: the scout rides along with an engine that is up for
+    // something else, and never wakes it.
+    if (st === 'cooling' || (src.requiresCloudflare && solverQueueing()) || (src.id.startsWith('sw:') && (engineState() !== 'up' || engineSleeping()))) {
       deferred++;
       continue;
     }
@@ -454,7 +457,7 @@ export async function runScout(seriesId: string, ask: ScoutAsk = {}): Promise<Sc
   // never follows it.
   if (!ask.only && await backupsAllowed() && await stuckLongEnough(seriesId)) {
     const link = (await parkedLinksFor(seriesId))[0];
-    if (link && engineState() === 'up' && installLockHolder() === null && await makeRoom()) {
+    if (link && engineState() === 'up' && !engineSleeping() && installLockHolder() === null && await makeRoom()) {
       const got = await installTrial(link.pkg_name, {
         name: link.name, lang: link.lang ?? lang.lang, via: link.via ?? 'scout', who: 'backup', want: link.source_id.slice(SW_PREFIX.length),
         reason: 'link',
@@ -675,7 +678,7 @@ export interface StoreLook {
  */
 export async function storeLook(): Promise<StoreLook | null> {
   if (scouting || runtime.stopping || runtime.updating || runtime.repairing || runtime.autofixing || findRunning()) return null;
-  if (engineState() !== 'up' || installLockHolder() !== null) return null;
+  if (engineState() !== 'up' || engineSleeping() || installLockHolder() !== null) return null;
   if (limits.perHour <= 0 || scoutSearchesLeft() <= 0) return null;
   if (!(await backupsAllowed()) || !(await trialAllowed())) return null;
   scouting = true;

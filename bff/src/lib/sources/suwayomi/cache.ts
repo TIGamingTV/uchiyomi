@@ -34,6 +34,7 @@
 // Errors are only logged, once per run of failures: an engine that is still booting, or has gone away, must not
 // fill the log every few minutes, and nothing else waits on this succeeding.
 import { gql as defaultGql, suwayomiConfigured, engineAnswered, type Gql } from './client';
+import { engineSleeping, peeking } from './supervisor';
 import { OPS } from './operations';
 import { SW_PREFIX } from './sources';
 import { listActivity } from '../../downloadActivity';
@@ -106,10 +107,12 @@ export type TickResult = 'off' | 'unanswered' | 'running' | 'busy' | 'waiting' |
 export function engineCacheKeeper(overrides: Partial<KeeperDeps> = {}) {
   const d: KeeperDeps = {
     configured: suwayomiConfigured,
-    answered: engineAnswered,
+    // A low-memory engine asleep has no cache to clear: its supervisor empties it each time the engine stops. And a
+    // clear is housekeeping, never a reason to wake the engine or keep it up (supervisor.ts).
+    answered: () => engineAnswered() && !engineSleeping(),
     busy: extensionDownloadInFlight,
     lastEnded: lastExtensionDownloadEnded,
-    clear: () => clearEnginePageCache(),
+    clear: () => peeking(() => clearEnginePageCache()),
     now: () => Date.now(),
     log: console,
     settleMs: SETTLE_MS,
