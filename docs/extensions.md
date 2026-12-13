@@ -385,7 +385,8 @@ dex2jar fix in `engine/` goes on top of it. The supervisor:
 
 - starts the engine **without Chromium**. When Open site or an extension needs a WebView, it restarts the engine with
   Chromium, which takes a few seconds, and goes back to running without it once the WebView has gone unused for ten
-  minutes (`SUWAYOMI_WEBVIEW=on-demand`, the default; `always` keeps Chromium running, `off` never starts it);
+  minutes (`SUWAYOMI_WEBVIEW=on-demand`, the default; `always` keeps Chromium running, `off` never starts it). An
+  extension that has needed it once keeps it running for as long as its source is in use;
 - can make the engine **sleep while nothing uses it** (`SUWAYOMI_SLEEP=true`): the engine stops after
   `SUWAYOMI_IDLE_MINUTES` (15) without a request, so only the supervisor is left (about 10 MB). The next search,
   Discover, add or scheduled check starts it again and waits for it: 2.7 s on the test machine, longer on a slow NAS.

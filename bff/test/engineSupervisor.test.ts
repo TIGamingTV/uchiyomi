@@ -161,6 +161,46 @@ test('an extension asking for a WebView on a slim engine gets one, and one more 
   assert.equal(calls, 2);
 });
 
+test('a source whose extension needed a WebView keeps it up while used, and never wakes the engine for it', async () => {
+  // The supervisor cannot see a WebView run inside an extension, so in on-demand mode it went back to slim after its
+  // WebView idle time even while MangaFire was in use, and the next request failed on "CEF is disabled" and restarted
+  // it again. Reintroduce by dropping keepEngineWebView from the adapter: no POST /__supervisor/webview below.
+  const { readSupervisor, forgetSupervisor, peeking, ridingAlong } = await sup();
+  const { makeSuwayomiAdapter, forgetEngineWebViewSources } = await import('../src/lib/sources/suwayomi/sources');
+  const { gql } = await client();
+  forgetEngineWebViewSources();
+  fake.state = 'running';
+  await readSupervisor();
+  fake.errors = [{ message: 'Exception while fetching data (/fetchSourceManga) : CEF is disabled' }];
+  let calls = 0;
+  const run = (async (q: string, v?: Record<string, unknown>, t?: number) => {
+    calls++;
+    if (calls === 2) fake.errors = null;
+    return gql(q, v, t);
+  }) as typeof gql;
+  const adapter = makeSuwayomiAdapter({ id: '2', name: 'MangaFire', lang: 'en', supportsLatest: true } as any, run);
+  await adapter.search('solo').catch(() => null); // learns that it needs one
+  fake.seen = [];
+  await adapter.search('solo');
+  await adapter.search('solo');
+  const asks = () => fake.seen.filter((s) => s.path === '/__supervisor/webview').length;
+  assert.equal(asks(), 1, `asked once, then not again for a while: ${fake.seen.map((s) => s.path).join(', ')}`);
+
+  // A look never asks for it.
+  forgetSupervisor();
+  await readSupervisor();
+  fake.seen = [];
+  await peeking(() => adapter.search('solo'));
+  assert.equal(asks(), 0);
+  // Riding along, a sleeping engine stays asleep.
+  fake.state = 'asleep';
+  await readSupervisor();
+  fake.seen = [];
+  await ridingAlong(() => adapter.search('solo')).catch(() => null);
+  assert.deepEqual(fake.seen, []);
+  assert.equal(fake.state, 'asleep');
+});
+
 test('Health never wakes a sleeping engine to look at it', async () => {
   const { readSupervisor } = await sup();
   const { engineProbe } = await import('../src/lib/extensionEngine');
