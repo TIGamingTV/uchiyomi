@@ -100,12 +100,12 @@ jobs:
         run: |
           set -eu
           mkdir -p "$RUNNER_TEMP/data" && chmod 777 "$RUNNER_TEMP/data"
-          docker run -d --name e -p 127.0.0.1:4601:4567 -e ENGINE_SLEEP=true -v "$RUNNER_TEMP/data:/home/suwayomi/.local/share/Tachidesk" "$TAG"
+          docker run -d --name sw-engine -p 127.0.0.1:4601:4567 -e ENGINE_SLEEP=true -v "$RUNNER_TEMP/data:/home/suwayomi/.local/share/Tachidesk" "$TAG"
           for i in $(seq 1 60); do curl -sf http://127.0.0.1:4601/__supervisor/health >/dev/null && break; sleep 2; done
           curl -s http://127.0.0.1:4601/__supervisor/state | jq -e '.state == "asleep"'
           curl -sf -m 240 http://127.0.0.1:4601/api/v1/settings/about/ | grep -q Suwayomi-Server
           curl -s http://127.0.0.1:4601/__supervisor/state | tee /dev/stderr | jq -e '.state == "running" and .mode == "slim"'
-          docker stop e >/dev/null && docker logs e | grep -E 'supervisor|Starting Suwayomi'
+          docker stop sw-engine >/dev/null && docker logs sw-engine | grep -E 'supervisor|Starting Suwayomi'
 
       - name: Push
         env:
