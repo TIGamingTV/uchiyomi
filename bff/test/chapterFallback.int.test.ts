@@ -27,7 +27,7 @@ if (DSN) {
 }
 const skip = DSN ? false : 'set TEST_DATABASE_URL to run';
 
-const PRI = 'fb-pri', FOL = 'fb-fol', NEW = 'fb-new';
+const PRI = 'fb-pri', FOL = 'fb-fol', NEW = 'fb-new', SLEEPY = 'fb-sleepy';
 const failures = new Map<string, number>();
 const asked: string[] = [];
 const realFetch = globalThis.fetch;
@@ -68,6 +68,9 @@ before(async () => {
   registerAdapter(adapter(PRI) as any);
   registerAdapter(adapter(FOL) as any);
   registerAdapter(adapter(NEW) as any);
+  // A source on a low-memory extension engine that is asleep for a run that may not wake it (supervisor.ts).
+  const { EngineAsleepError } = await import('../src/lib/sources/suwayomi/supervisor');
+  registerAdapter({ ...adapter(SLEEPY), async getPageUrls() { throw new EngineAsleepError('asleep'); } } as any);
 });
 
 beforeEach(async () => {
@@ -76,13 +79,13 @@ beforeEach(async () => {
   clearPace?.();
   if (ROOT) {
     rmSync(join(ROOT, 'Fallback Tale'), { recursive: true, force: true });
-    await q('DELETE FROM source_health WHERE source_id = ANY($1::text[])', [[PRI, FOL, NEW]]).catch(() => {});
+    await q('DELETE FROM source_health WHERE source_id = ANY($1::text[])', [[PRI, FOL, NEW, SLEEPY]]).catch(() => {});
   }
 });
 
 after(async () => {
   globalThis.fetch = realFetch;
-  if (DSN) await q('DELETE FROM source_health WHERE source_id = ANY($1::text[])', [[PRI, FOL, NEW]]).catch(() => {});
+  if (DSN) await q('DELETE FROM source_health WHERE source_id = ANY($1::text[])', [[PRI, FOL, NEW, SLEEPY]]).catch(() => {});
   if (ROOT) rmSync(ROOT, { recursive: true, force: true });
 });
 
@@ -432,4 +435,26 @@ test('a copy on a source switched off mid-run is never asked: the same number co
   } finally {
     await setDisabled(PRI, false);
   }
+});
+
+test('an engine asleep is not a failed chapter: not asked, no hunt, and a follower may still land it', { skip }, async () => {
+  // Finishing downloads rides along with a low-memory extension engine (lib/sources/suwayomi/supervisor.ts): asleep or
+  // restarting partway through the run, its copies fail with EngineAsleepError before any site is asked. Reintroduce
+  // by counting that as a failure: this answers `failed` (a chapter_failures row, a try towards the retry cap) and hunts.
+  let hunts = 0;
+  const hunt = async () => { hunts++; return chapter(NEW, 'new-one', 15); };
+  const alone = await run(chapter(SLEEPY, 'sleepy-one', 15), [], { hunt }).result;
+  assert.deepEqual(alone, { kind: 'skipped', why: 'asleep' });
+  assert.equal(hunts, 0, 'no source hunt for an engine asleep');
+  assert.deepEqual(asked, [], 'no site was asked');
+
+  const followed = await run(chapter(SLEEPY, 'sleepy-one', 16), [chapter(FOL, 'fol-one', 16)], { hunt }).result;
+  assert.deepEqual([followed.kind, followed.via], ['landed', FOL], 'the same number came from a follower on another engine');
+  assert.deepEqual(followed.switched, { from: SLEEPY, why: 'asleep' });
+  assert.equal(hunts, 0);
+  // The stage note is written in the background (void noteStage): give it the time it would take.
+  await new Promise((r) => setTimeout(r, 200));
+  const health = await q('SELECT consecutive, stages FROM source_health WHERE source_id = $1', [SLEEPY]);
+  assert.equal(Number(health[0]?.consecutive ?? 0), 0, 'the sleeping source earned no health strike');
+  assert.equal(health[0]?.stages?.pages?.failAt, undefined, 'nor a failed pages stage on Health');
 });

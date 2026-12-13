@@ -6,6 +6,7 @@ import { q, one } from './db';
 import { getSource, SourceChapter, withTimeout } from './sources';
 import { persistScan, setBookDates, setBookMeta, DL_ROOT } from './library';
 import { autoUpdatePaused, blockedNow, isDisabled, noteStage } from './sourceHealth';
+import { isEngineAsleep } from './sources/suwayomi/supervisor';
 import { standingsOf, switchedOff } from './sourceStanding';
 import { noteChapterFailure } from './chapterFailures';
 import { budgetFor } from './sources/budget';
@@ -430,8 +431,9 @@ async function visitSeries(seriesId: string, maxNew: number, opts: UpdateOpts): 
     askedSource = true;
     const list = await withTimeout(adapter.listChapters(f.ref), budgetFor(adapter, LIST_TIMEOUT)).catch((e) => {
       // #115: the sweep asks every followed source every night and used to keep what it learned to itself. A
-      // throw is chapter-stage evidence (non-escalating: it never touches the cooldown); our own timeout is not.
-      if (!e?.selfTimeout) void noteStage(f.source, 'chapters', 'fail', { error: String(e?.message || 'listChapters failed') });
+      // throw is chapter-stage evidence (non-escalating: it never touches the cooldown); our own timeout is not, and
+      // neither is a low-memory engine asleep while the sweep rides along (sources/suwayomi/supervisor.ts).
+      if (!e?.selfTimeout && !isEngineAsleep(e)) void noteStage(f.source, 'chapters', 'fail', { error: String(e?.message || 'listChapters failed') });
       return null;
     });
     if (!list) { stale.set(f.source, 'threw'); continue; }
@@ -900,8 +902,8 @@ async function visitSeries(seriesId: string, maxNew: number, opts: UpdateOpts): 
       if (out.why === 'on_disk' && newest && newest.number === ch.number) newest = { ...newest, state: 'on_disk' };
       // Never asked -- its source is refusing and nothing else lists it -- is the old loop's `continue`:
       // not an attempt, not a failure, and no ledger row towards the retry cap for a chapter nobody tried. Nor is a
-      // number hidden while the queue waited (#240).
-      if (out.why === 'refusing' || out.why === 'hidden') attempts--;
+      // number hidden while the queue waited (#240), nor one a sleeping low-memory engine kept from the site (riding along).
+      if (out.why === 'refusing' || out.why === 'hidden' || out.why === 'asleep') attempts--;
     } else {
       failed++; // a failed chapter shouldn't abort the rest, but it must not vanish either
       await noteChapterFailure({ seriesId, title: s.title, number: ch.number, sourceId: out.via, err: out.err });
